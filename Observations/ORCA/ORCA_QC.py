@@ -52,7 +52,7 @@ import math
 
 # First find the NetCDF3 file, which was previously downloaded from ERDDAP
 StationName = "DB" # choose any station abbreviation here
-FileName = Path("Original_ORCA_data") / f"orca_{StationName}_orig.nc"
+FileName = Path("Observations/ORCA/Original_ORCA_data") / f"orca_{StationName}_orig.nc"
 
 ds = xr.open_dataset(FileName, engine="scipy")
 
@@ -283,7 +283,7 @@ def screen_spikes_by_depth(
     obs,
     variables,
     year,
-    threshold=10.0,
+    threshold=15.0,
     window=11,
     min_periods=5,
 ):
@@ -362,7 +362,7 @@ candidates_2024 = screen_spikes_by_depth(
     obs,
     variables=variables_to_screen,
     year=2024,
-    threshold=6.0,
+    threshold=15.0,
     window=11,
     min_periods=5,
 )
@@ -370,3 +370,53 @@ candidates_2024 = screen_spikes_by_depth(
 print(candidates_2024.head(30).to_string(index=False))
 # Optional: save flagged rows for manual review.
 # candidates_2024.to_csv("ORCA_2024_spike_candidates.csv", index=False)
+
+# One figure per variable; gray points are all screened observations and
+# orange crosses are spike candidates. Points are colored by depth only via
+# grouping for separate scatter calls; depths share a neutral color for clarity.
+
+plot_year = 2024
+plot_data = obs.loc[
+    obs["time"].notna() & obs["z"].notna() & obs["time"].dt.year.eq(plot_year)
+].copy()
+plot_data["time"] = pd.to_datetime(plot_data["time"], utc=True)
+
+for variable in variables_to_screen:
+    if variable not in plot_data.columns:
+        continue
+
+    values = pd.to_numeric(plot_data[variable], errors="coerce")
+    plot_data_var = plot_data.loc[np.isfinite(values)].copy()
+    if plot_data_var.empty:
+        print(f"No finite {variable} data for {plot_year}")
+        continue
+
+    fig, ax = plt.subplots(figsize=(13, 5))
+
+    # Color observations by depth; use points rather than connecting casts
+    # across gaps in time. A colorbar helps identify the depth of each point.
+    points = ax.scatter(
+        plot_data_var["time"], plot_data_var[variable],
+        c=plot_data_var["z"], cmap="viridis", s=12, alpha=0.65,
+        linewidths=0,
+    )
+    fig.colorbar(points, ax=ax, label="Depth (m; positive down)")
+
+    flagged = candidates_2024.loc[
+        candidates_2024["variable"].eq(variable)
+    ]
+    if not flagged.empty:
+        ax.scatter(
+            pd.to_datetime(flagged["time"], utc=True), flagged["value"],
+            s=65, marker="x", color="darkorange", linewidths=1.8,
+            label=f"Spike candidates (n={len(flagged)})", zorder=3,
+        )
+        ax.legend(frameon=False)
+
+    ax.set_title(f"{StationName} {plot_year}: {variable}")
+    ax.set_xlabel("Time (UTC)")
+    ax.set_ylabel(variable)
+    ax.grid(True, alpha=0.25)
+    fig.tight_layout()
+    plt.show()
+
