@@ -302,7 +302,7 @@ def screen_spikes_by_depth(
             print(f"Skipping missing column: {variable}")
             continue
 
-        work = data.loc[:, [c for c in ["order_id", "time", "z", variable]
+        work = data.loc[:, [c for c in ["index", "time", "z", variable]
                            if c in data.columns]].copy()
         work[variable] = pd.to_numeric(work[variable], errors="coerce")
         work = work.loc[np.isfinite(work[variable])].sort_values(["z", "time"])
@@ -342,7 +342,7 @@ def screen_spikes_by_depth(
             ["variable", "time", "z"]
         )
     return pd.DataFrame(
-        columns=["order_id", "time", "z", "variable", "value",
+        columns=["index", "time", "z", "variable", "value",
                  "local_median", "local_MAD", "robust_z"]
     )
 
@@ -357,66 +357,107 @@ variables_to_screen = [
 ]
 variables_to_screen = [v for v in variables_to_screen if v in obs.columns]
 
-# Start with one year to limit memory/runtime; change year to screen another.
-candidates_2024 = screen_spikes_by_depth(
-    obs,
-    variables=variables_to_screen,
-    year=2024,
-    threshold=15.0,
-    window=11,
-    min_periods=5,
+obs["time"] = pd.to_datetime(obs["time"], utc=True)
+years = sorted(obs["time"].dropna().dt.year.unique())
+
+candidate_frames = []
+
+for year in years:
+    candidates_year = screen_spikes_by_depth(
+        obs,
+        variables=variables_to_screen,
+        year=year,
+        threshold=15.0,
+        window=11,
+        min_periods=5,
+    )
+    if not candidates_year.empty:
+        candidate_frames.append(candidates_year)
+
+candidates = (
+    pd.concat(candidate_frames, ignore_index=True)
+    if candidate_frames
+    else pd.DataFrame()
 )
 
-print(candidates_2024.head(30).to_string(index=False))
-# Optional: save flagged rows for manual review.
-# candidates_2024.to_csv("ORCA_2024_spike_candidates.csv", index=False)
+print(candidates.head(30).to_string(index=False))
+
+# Optional: save flagged rows for manual review, change name below accordingly.
+# candidates.to_csv("ORCA_2024_spike_candidates.csv", index=False)
 
 # One figure per variable; gray points are all screened observations and
 # orange crosses are spike candidates. Points are colored by depth only via
 # grouping for separate scatter calls; depths share a neutral color for clarity.
+# re-run %matplotlib qt in the console for interactive plots on variable, year 
+# of interest only!
 
-plot_year = 2024
-plot_data = obs.loc[
-    obs["time"].notna() & obs["z"].notna() & obs["time"].dt.year.eq(plot_year)
-].copy()
-plot_data["time"] = pd.to_datetime(plot_data["time"], utc=True)
+for plot_year in years:
+    plot_data = obs.loc[
+        obs["time"].notna()
+        & obs["z"].notna()
+        & obs["time"].dt.year.eq(plot_year)
+    ].copy()
 
-for variable in variables_to_screen:
-    if variable not in plot_data.columns:
-        continue
-
-    values = pd.to_numeric(plot_data[variable], errors="coerce")
-    plot_data_var = plot_data.loc[np.isfinite(values)].copy()
-    if plot_data_var.empty:
-        print(f"No finite {variable} data for {plot_year}")
-        continue
-
-    fig, ax = plt.subplots(figsize=(13, 5))
-
-    # Color observations by depth; use points rather than connecting casts
-    # across gaps in time. A colorbar helps identify the depth of each point.
-    points = ax.scatter(
-        plot_data_var["time"], plot_data_var[variable],
-        c=plot_data_var["z"], cmap="viridis", s=12, alpha=0.65,
-        linewidths=0,
-    )
-    fig.colorbar(points, ax=ax, label="Depth (m; positive down)")
-
-    flagged = candidates_2024.loc[
-        candidates_2024["variable"].eq(variable)
+    year_candidates = candidates.loc[
+        pd.to_datetime(candidates["time"], utc=True).dt.year.eq(plot_year)
     ]
-    if not flagged.empty:
-        ax.scatter(
-            pd.to_datetime(flagged["time"], utc=True), flagged["value"],
-            s=65, marker="x", color="darkorange", linewidths=1.8,
-            label=f"Spike candidates (n={len(flagged)})", zorder=3,
+
+    for variable in variables_to_screen:
+        values = pd.to_numeric(plot_data[variable], errors="coerce")
+        plot_data_var = plot_data.loc[np.isfinite(values)].copy()
+        if plot_data_var.empty:
+            continue
+
+        fig, ax = plt.subplots(figsize=(13, 5))
+
+        # One scatter for observations; this is the clickable artist.
+        points = ax.scatter(
+            plot_data_var["time"], plot_data_var[variable],
+            c=plot_data_var["z"], cmap="viridis", s=12, alpha=0.65,
+            linewidths=0, picker=6,
         )
-        ax.legend(frameon=False)
+        fig.colorbar(points, ax=ax, label="Depth (m; positive down)")
 
-    ax.set_title(f"{StationName} {plot_year}: {variable}")
-    ax.set_xlabel("Time (UTC)")
-    ax.set_ylabel(variable)
-    ax.grid(True, alpha=0.25)
-    fig.tight_layout()
-    plt.show()
+        flagged = year_candidates.loc[
+            year_candidates["variable"].eq(variable)
+        ]
+        if not flagged.empty:
+            ax.scatter(
+                flagged["time"], flagged["value"],
+                s=65, marker="x", color="darkorange", linewidths=1.8,
+                label=f"Spike candidates (n={len(flagged)})",
+                zorder=3,
+            )
+            ax.legend(frameon=False)
 
+        def report_picked_point(
+            event,
+            points=points,
+            data=plot_data_var.copy(),
+            variable=variable,
+            ax=ax,
+        ):
+            if event.artist is not points or len(event.ind) == 0:
+                return
+
+            offsets = points.get_offsets()[event.ind]
+            pixel_xy = ax.transData.transform(offsets)
+            mouse_xy = [event.mouseevent.x, event.mouseevent.y]
+            nearest = event.ind[
+                np.argmin(np.linalg.norm(pixel_xy - mouse_xy, axis=1))
+            ]
+
+            row = data.iloc[nearest]
+            print(
+                f"index={row.get('index')}, time={row['time']}, "
+                f"depth={row['z']} m, {variable}={row[variable]}"
+            )
+
+        fig.canvas.mpl_connect("pick_event", report_picked_point)
+
+        ax.set_title(f"{StationName} {plot_year}: {variable}")
+        ax.set_xlabel("Time (UTC)")
+        ax.set_ylabel(variable)
+        ax.grid(True, alpha=0.25)
+        fig.tight_layout()
+        plt.show()
