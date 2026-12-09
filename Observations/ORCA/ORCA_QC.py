@@ -52,7 +52,9 @@ import math
 
 # First find the NetCDF3 file, which was previously downloaded from ERDDAP
 StationName = "DB" # choose any station abbreviation here
-FileName = Path("Observations/ORCA/Original_ORCA_data") / f"orca_{StationName}_orig.nc"
+
+script_dir = Path(__file__).resolve().parent
+FileName = script_dir / "Original_ORCA_data" / f"orca_{StationName}_orig.nc"
 
 ds = xr.open_dataset(FileName, engine="scipy")
 
@@ -284,7 +286,7 @@ def screen_spikes_by_depth(
     variables,
     year,
     threshold=15.0,
-    window=11,
+    window=11, # double check this and vary this, maybe per year
     min_periods=5,
 ):
     """Return long-form candidate rows using rolling median/MAD by depth."""
@@ -391,8 +393,8 @@ print(candidates.head(30).to_string(index=False))
 # re-run %matplotlib qt in the console for interactive plots on variable 
 # (variables_plot), year of interest only (years_plot)!
 
-years_plot = [2013] # or years
-variables_plot = ["Chl (mg m-3)"] # or variables_to_screen
+years_plot = [2011] # or years
+variables_plot = ["DO (uM)"] # or variables_to_screen
 
 for plot_year in years_plot:
     plot_data = obs.loc[
