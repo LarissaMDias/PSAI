@@ -285,9 +285,9 @@ def screen_spikes_by_depth(
     obs,
     variables,
     year,
-    threshold=15.0,
-    window=11, # double check this and vary this, maybe per year
-    min_periods=5,
+    threshold=15.0, # of MAD beyond rolling median
+    window=30, # number of adjacent points, same depth level and year
+    min_periods=7, # must have at least this # observations to calculate MAD and median
 ):
     """Return long-form candidate rows using rolling median/MAD by depth."""
     data = obs.loc[obs["time"].notna() & obs["z"].notna()].copy()
@@ -295,7 +295,7 @@ def screen_spikes_by_depth(
     data = data.loc[data["time"].dt.year.eq(year)]
     results = []
 
-    def rolling_mad(values):
+    def rolling_mad(values): # mean absolute deviation, less influenced by extremes than SD
         median = np.median(values)
         return np.median(np.abs(values - median))
 
@@ -370,8 +370,8 @@ for year in years:
         variables=variables_to_screen,
         year=year,
         threshold=15.0,
-        window=11,
-        min_periods=5,
+        window=30, # number adjacent points on the same depth level and year
+        min_periods=7,
     )
     if not candidates_year.empty:
         candidate_frames.append(candidates_year)
@@ -393,8 +393,8 @@ print(candidates.head(30).to_string(index=False))
 # re-run %matplotlib qt in the console for interactive plots on variable 
 # (variables_plot), year of interest only (years_plot)!
 
-years_plot = [2011] # or years
-variables_plot = ["DO (uM)"] # or variables_to_screen
+years_plot = years # [2011]
+variables_plot = variables_to_screen # ["DO (uM)"] 
 
 for plot_year in years_plot:
     plot_data = obs.loc[
@@ -475,17 +475,18 @@ for plot_year in years_plot:
         ax.grid(True, alpha=0.25)
         fig.tight_layout()
         plt.show()
-# %% If identified, set points that were erroneous to NaN; modify as needed
+        
+# If identified, set points that were erroneous to NaN; modify as needed
 
-chl_col = "Chl (mg m-3)"
+#chl_col = "Chl (mg m-3)"
 
-mask = pd.to_numeric(obs["index"], errors="coerce").eq(3536252)
-print(obs.loc[mask, ["index", "time", "z", chl_col]])
+#mask = pd.to_numeric(obs["index"], errors="coerce").eq(3536252)
+#print(obs.loc[mask, ["index", "time", "z", chl_col]])
 
-if mask.sum() != 1:
-    raise ValueError(f"Expected one matching row; found {mask.sum()}")
+#if mask.sum() != 1:
+#    raise ValueError(f"Expected one matching row; found {mask.sum()}")
 
-obs.loc[mask, chl_col] = np.nan
+#obs.loc[mask, chl_col] = np.nan
 # %% Compare to PyESPER estimates
 
 # First, how many estimateable observations are there? 
