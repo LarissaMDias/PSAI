@@ -388,10 +388,13 @@ print(candidates.head(30).to_string(index=False))
 # One figure per variable; gray points are all screened observations and
 # orange crosses are spike candidates. Points are colored by depth only via
 # grouping for separate scatter calls; depths share a neutral color for clarity.
-# re-run %matplotlib qt in the console for interactive plots on variable, year 
-# of interest only!
+# re-run %matplotlib qt in the console for interactive plots on variable 
+# (variables_plot), year of interest only (years_plot)!
 
-for plot_year in years:
+years_plot = [2013] # or years
+variables_plot = ["Chl (mg m-3)"] # or variables_to_screen
+
+for plot_year in years_plot:
     plot_data = obs.loc[
         obs["time"].notna()
         & obs["z"].notna()
@@ -402,7 +405,7 @@ for plot_year in years:
         pd.to_datetime(candidates["time"], utc=True).dt.year.eq(plot_year)
     ]
 
-    for variable in variables_to_screen:
+    for variable in variables_plot:
         values = pd.to_numeric(plot_data[variable], errors="coerce")
         plot_data_var = plot_data.loc[np.isfinite(values)].copy()
         if plot_data_var.empty:
@@ -410,29 +413,38 @@ for plot_year in years:
 
         fig, ax = plt.subplots(figsize=(13, 5))
 
-        # One scatter for observations; this is the clickable artist.
-        points = ax.scatter(
-            plot_data_var["time"], plot_data_var[variable],
-            c=plot_data_var["z"], cmap="viridis", s=12, alpha=0.65,
-            linewidths=0, picker=6,
+        # Draw a subset of background observations to reduce rendering load.
+        background = plot_data_var.iloc[::5]
+        ax.scatter(
+            background["time"], background[variable],
+            c=background["z"], cmap="viridis", s=5, alpha=0.4,
+            linewidths=0, rasterized=True,
         )
-        fig.colorbar(points, ax=ax, label="Depth (m; positive down)")
 
         flagged = year_candidates.loc[
             year_candidates["variable"].eq(variable)
-        ]
+        ].reset_index(drop=True)
+
         if not flagged.empty:
-            ax.scatter(
+            candidate_points = ax.scatter(
                 flagged["time"], flagged["value"],
                 s=65, marker="x", color="darkorange", linewidths=1.8,
-                label=f"Spike candidates (n={len(flagged)})",
-                zorder=3,
+                picker=8, zorder=3,
             )
-            ax.legend(frameon=False)
+
+            def report_candidate(event, points=candidate_points, data=flagged):
+                if event.artist is points and len(event.ind):
+                    row = data.iloc[event.ind[0]]
+                    print(
+                        f"index={row.get('index')}, time={row['time']}, "
+                        f"depth={row['z']} m, {row['variable']}={row['value']}"
+                    )
+
+            fig.canvas.mpl_connect("pick_event", report_candidate)
 
         def report_picked_point(
             event,
-            points=points,
+            points=candidate_points,
             data=plot_data_var.copy(),
             variable=variable,
             ax=ax,
@@ -461,3 +473,20 @@ for plot_year in years:
         ax.grid(True, alpha=0.25)
         fig.tight_layout()
         plt.show()
+# %% If identified, set points that were erroneous to NaN; modify as needed
+
+chl_col = "Chl (mg m-3)"
+
+mask = pd.to_numeric(obs["index"], errors="coerce").eq(3536252)
+print(obs.loc[mask, ["index", "time", "z", chl_col]])
+
+if mask.sum() != 1:
+    raise ValueError(f"Expected one matching row; found {mask.sum()}")
+
+obs.loc[mask, chl_col] = np.nan
+# %% Compare to PyESPER estimates
+
+# First, how many estimateable observations are there? 
+np.isfinite(obs["DO (uM)"]).sum() #2240825
+#np.isfinite(obs["NO3 (uM)"]).sum()
+
