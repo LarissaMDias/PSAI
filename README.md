@@ -1,3 +1,9 @@
+> **⚠️ Work in Progress — Active Development**
+> 
+> The **PSAI** data product and accompanying codebase are currently under active development and have not yet undergone formal peer review or validation. Methods, file structures, and outputs are subject to change without notice. 
+> 
+> Please use with caution for scientific applications. If you encounter bugs, have questions, or are interested in collaborating, please open an [Issue](../../issues) or contact the authors directly.
+
 # Puget Sound Acidification and Impacts (PSAI)
 
 PSAI is an in-progress tool that adjusts LiveOcean biogeochemical (LiveOcean-BGC) model output to align more closely with observations. It uses machine learning methods trained on model-observation differences, also called model residuals or model-data misfits, to dynamically correct model bias (overall misfit). 
