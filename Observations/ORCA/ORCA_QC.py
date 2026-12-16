@@ -47,8 +47,7 @@ import numpy as np
 import pandas as pd
 import gsw
 import matplotlib.pyplot as plt
-import time
-import math
+from PyESPER.mixed import mixed
 
 # First find the NetCDF3 file, which was previously downloaded from ERDDAP
 StationName = "DB" # choose any station abbreviation here
@@ -150,8 +149,10 @@ obs = (
         "_pair_order": "index",
     })
 )
-
 obs["time"] = pd.to_datetime(obs["time"], utc=True)
+obs["cast_start_time"] = pd.to_datetime(obs["cast_start_time"], utc=True)
+
+obs["time"] = obs["time"].fillna(obs["cast_start_time"])
 obs["year"] = obs["time"].dt.year
 
 station_coords = {
@@ -393,8 +394,8 @@ print(candidates.head(30).to_string(index=False))
 # re-run %matplotlib qt in the console for interactive plots on variable 
 # (variables_plot), year of interest only (years_plot)!
 
-years_plot = years # [2011]
-variables_plot = variables_to_screen # ["DO (uM)"] 
+years_plot =  [2011] # years
+variables_plot =  ["DO (uM)"] # variables_to_screen
 
 for plot_year in years_plot:
     plot_data = obs.loc[
@@ -489,7 +490,330 @@ for plot_year in years_plot:
 #obs.loc[mask, chl_col] = np.nan
 # %% Compare to PyESPER estimates
 
-# First, how many estimateable observations are there? 
-np.isfinite(obs["DO (uM)"]).sum() #2240825
-#np.isfinite(obs["NO3 (uM)"]).sum()
+# Replace the single-depth ESPER comparison section with this.
+# Assumes obs already contains year, z, lon, lat, SA, CT, original salinity,
+# original temperature, and DO (uM); numpy, pandas, gsw, and mixed are available.
+
+# Build one ESPER prediction for every year-depth combination, using annual
+# mean original salinity and temperature at that same depth.
+predictor_cols = {
+    "salinity": "sea_water_practical_salinity",
+    "temperature": "sea_water_temperature",
+}
+
+prediction_grid = (
+    obs.dropna(subset=["year", "z"])
+    .groupby(["year", "z"], as_index=False)[list(predictor_cols.values())]
+    .mean()
+    .dropna(subset=list(predictor_cols.values()))
+    .sort_values(["year", "z"])
+    .reset_index(drop=True)
+)
+
+lon = obs["lon"].dropna().iloc[0]
+lat = obs["lat"].dropna().iloc[0]
+
+OutputCoordinates = {
+    "longitude": [lon] * len(prediction_grid),
+    "latitude": [lat] * len(prediction_grid),
+    "depth": prediction_grid["z"].astype(float).tolist(),
+}
+
+PredictorMeasurements = {
+    key: prediction_grid[column].tolist()
+    for key, column in predictor_cols.items()
+}
+
+# EstDates must align one-for-one with the coordinate/predictor rows.
+EstDates_for_predictions = prediction_grid["year"].astype(int).tolist()
+
+Estimates, Uncertainties = mixed(
+    ["oxygen"],
+    OutputCoordinates,
+    PredictorMeasurements,
+    EstDates=EstDates_for_predictions,
+    Equations=[8],
+)
+print("Prediction rows:", len(prediction_grid))
+print(prediction_grid[
+    ["year", "z", "sea_water_practical_salinity", "sea_water_temperature"]
+].head(10).to_string(index=False))
+
+for col in ["year", "z", "sea_water_practical_salinity", "sea_water_temperature"]:
+    values = pd.to_numeric(prediction_grid[col], errors="coerce")
+    finite = values[np.isfinite(values)]
+    print(
+        col,
+        "finite:", len(finite),
+        "min:", finite.min() if len(finite) else None,
+        "max:", finite.max() if len(finite) else None,
+    )
+est = np.asarray(Estimates["oxygen8"], dtype=float)
+unc = np.asarray(Uncertainties["oxygen8"], dtype=float)
+print("Finite estimates:", np.isfinite(est).sum(), "of", est.size) # sanity check
+print("Finite uncertainties:", np.isfinite(unc).sum(), "of", unc.size)
+
+if est.size != len(prediction_grid) or unc.size != len(prediction_grid):
+    raise ValueError(
+        "Expected one oxygen estimate and uncertainty per year-depth row; "
+        f"got {est.size} estimates and {unc.size} uncertainties for "
+        f"{len(prediction_grid)} rows. Shapes: Estimates={np.shape(Estimates)}, "
+        f"Uncertainties={np.shape(Uncertainties)}"
+    )
+
+prediction_grid["estimate"] = est
+prediction_grid["uncertainty"] = unc
+
+# Convert observed oxygen from umol/L to umol/kg to match ESPER units.
+p_obs = gsw.p_from_z(-obs["z"].to_numpy(dtype=float), obs["lat"].to_numpy(dtype=float))
+rho_obs = gsw.rho(
+    obs["SA"].to_numpy(dtype=float),
+    obs["CT"].to_numpy(dtype=float),
+    p_obs,
+)
+obs["DO (umol kg-1)"] = obs["DO (uM)"].to_numpy(dtype=float) * 1000 / rho_obs
+
+# Attach the relevant year-depth estimate to every observation at that cell.
+comparison = obs.merge(
+    prediction_grid[["year", "z", "estimate", "uncertainty"]],
+    on=["year", "z"],
+    how="left",
+    validate="many_to_one",
+)
+comparison["difference"] = (
+    comparison["DO (umol kg-1)"] - comparison["estimate"]
+)
+comparison["uncertainties_away"] = (
+    comparison["difference"].abs() / comparison["uncertainty"]
+)
+
+far_observations = comparison.loc[
+    np.isfinite(comparison["DO (umol kg-1)"])
+    & np.isfinite(comparison["uncertainties_away"])
+    & (comparison["uncertainty"] > 0)
+    & (comparison["uncertainties_away"] > 10)
+].copy()
+
+print(
+    far_observations[
+        ["index", "time", "z", "DO (umol kg-1)", "estimate",
+         "uncertainty", "difference", "uncertainties_away"]
+    ].to_string(index=False)
+)
+
+obs_col = "DO (umol kg-1)"
+
+# Mean observed oxygen at each year-depth combination
+mean_obs = (
+    obs.loc[
+        np.isfinite(obs[obs_col])
+        & obs["year"].notna()
+        & obs["z"].notna()
+    ]
+    .groupby(["year", "z"], as_index=False)
+    .agg(
+        mean_observed=(obs_col, "mean"),
+        n_observations=(obs_col, "count"),
+    )
+)
+
+# Round depth keys to avoid mismatches from floating-point representation.
+mean_obs["year"] = mean_obs["year"].astype(int)
+mean_obs["z_key"] = mean_obs["z"].round(3)
+
+estimates = prediction_grid[
+    ["year", "z", "estimate", "uncertainty"]
+].copy()
+estimates["year"] = estimates["year"].astype(int)
+estimates["z_key"] = estimates["z"].round(3)
+
+# Require one ESPER prediction per year-depth combination.
+if estimates.duplicated(["year", "z_key"]).any():
+    raise ValueError("prediction_grid has duplicate year-depth predictions.")
+
+comparison = mean_obs.merge(
+    estimates[["year", "z_key", "estimate", "uncertainty"]],
+    on=["year", "z_key"],
+    how="left",
+    validate="one_to_one",
+)
+
+comparison["difference"] = comparison["mean_observed"] - comparison["estimate"]
+comparison["uncertainties_away"] = (
+    comparison["difference"].abs() / comparison["uncertainty"]
+)
+
+more_than_5 = comparison.loc[
+    np.isfinite(comparison["uncertainties_away"])
+    & (comparison["uncertainty"] > 0)
+    & (comparison["uncertainties_away"] > 5)
+].sort_values(["year", "z"])
+
+print(
+    more_than_5[
+        ["year", "z_key", "n_observations", "mean_observed",
+         "estimate", "uncertainty", "difference", "uncertainties_away"]
+    ].to_string(index=False)
+)
+# %% Inspect erroneous profiles and casts, as needed
+
+year_check = 2025
+
+profile = (
+    comparison.loc[comparison["year"].eq(year_check)]
+    .sort_values("z_key")
+)
+
+fig, ax = plt.subplots(figsize=(6, 9))
+ax.plot(profile["mean_observed"], profile["z_key"], label="ORCA annual mean")
+ax.plot(profile["estimate"], profile["z_key"], label="ESPER estimate")
+ax.fill_betweenx(
+    profile["z_key"],
+    profile["estimate"] - profile["uncertainty"],
+    profile["estimate"] + profile["uncertainty"],
+    alpha=0.2,
+    label="ESPER ± 1 uncertainty",
+)
+ax.invert_yaxis()
+ax.set_xlabel("Dissolved oxygen (µmol/kg)")
+ax.set_ylabel("Depth (m)")
+ax.set_title(f"{StationName} {year_check}: annual oxygen profile")
+ax.grid(alpha=0.3)
+ax.legend()
+plt.tight_layout()
+plt.show()
+
+target_index = 5224930
+
+target = obs.loc[obs["index"].eq(target_index)].iloc[0]
+print(target[["index", "time", "z", "DO (umol kg-1)"]])
+
+if "cast_start_time" not in obs.columns:
+    raise KeyError("obs has no cast_start_time column to group profile samples.")
+
+cast = (
+    obs.loc[obs["cast_start_time"].eq(target["cast_start_time"])]
+    .dropna(subset=["z", "DO (umol kg-1)"])
+    .sort_values("z")
+    .copy()
+)
+
+pred = prediction_grid.loc[
+    prediction_grid["year"].astype(int).eq(int(target["year"]))
+].copy()
+
+cast["z_key"] = cast["z"].round(3)
+pred["z_key"] = pred["z"].round(3)
+
+cast = cast.merge(
+    pred[["z_key", "estimate", "uncertainty"]],
+    on="z_key",
+    how="left",
+    validate="many_to_one",
+)
+
+fig, ax = plt.subplots(figsize=(6, 9))
+ax.plot(cast["DO (umol kg-1)"], cast["z"], "o-", label="ORCA cast")
+ax.plot(cast["estimate"], cast["z"], "-", label="ESPER annual estimate")
+ax.invert_yaxis()
+ax.set_xlabel("Dissolved oxygen (µmol/kg)")
+ax.set_ylabel("Depth (m)")
+ax.set_title(f"Cast starting {target['cast_start_time']}")
+ax.grid(alpha=0.3)
+ax.legend()
+plt.tight_layout()
+plt.show()
+
+year_check = 2025
+z_min, z_max = 2, 90
+min_n = 20
+
+p = comparison.loc[
+    comparison["year"].eq(year_check)
+    & comparison["z_key"].between(z_min, z_max)
+    & (comparison["n_observations"] >= min_n)
+    & np.isfinite(comparison["mean_observed"])
+    & np.isfinite(comparison["estimate"])
+].sort_values("z_key").drop_duplicates("z_key")
+
+if len(p) < 2:
+    raise ValueError("Not enough shared depth levels to calculate depth averages.")
+
+depth = p["z_key"].to_numpy()
+depth_span = depth[-1] - depth[0]
+
+# Depth-weighted averages of the annual mean profiles
+orca_depth_average = np.trapezoid(p["mean_observed"], depth) / depth_span
+esper_depth_average = np.trapezoid(p["estimate"], depth) / depth_span
+
+print(f"Depth range used: {depth[0]:.2f}–{depth[-1]:.2f} m")
+print(f"ORCA depth-averaged oxygen:  {orca_depth_average:.2f} µmol/kg")
+print(f"ESPER depth-averaged oxygen: {esper_depth_average:.2f} µmol/kg")
+print(f"ORCA − ESPER:                {orca_depth_average - esper_depth_average:.2f} µmol/kg")
+# %% Save the file for future binning and compilation, but first inspect obs
+
+# Inspect obs before saving it to Parquet
+
+obs_to_save = obs.copy()
+obs_to_save["time"] = pd.to_datetime(obs_to_save["time"], utc=True)
+
+# Basic dimensions, columns, types, memory, and example records.
+print("Shape:", obs_to_save.shape)
+print("Memory (MB):", round(obs_to_save.memory_usage(deep=True).sum() / 1e6, 2))
+print("\nDtypes:\n", obs_to_save.dtypes)
+print("\nSample:\n", obs_to_save.head())
+
+# Missingness and uniqueness help identify redundant or mostly empty columns.
+missing = (obs_to_save.isna().mean() * 100).sort_values(ascending=False)
+print("\nMissing values (%):\n", missing.to_string())
+print("\nDuplicate full rows:", obs_to_save.duplicated().sum())
+if "index" in obs_to_save:
+    print("Duplicate observation IDs:", obs_to_save["index"].duplicated().sum())
+
+# Review unique values for likely metadata / constant fields.
+for col in ["source", "name", "otype", "cruise", "lon", "lat"]:
+    if col in obs_to_save:
+        print(f"{col}: {obs_to_save[col].nunique(dropna=False)} unique value(s); "
+              f"sample={obs_to_save[col].drop_duplicates().head(5).tolist()}")
+
+# Choose an explicit, compact set of columns to retain.
+# Add any QC/review columns you want to preserve if they exist in obs.
+keep_cols = [
+    "index", "time", "year", "z", "lon", "lat",
+    "Chl (mg m-3)", "CT", "SA", "NO3 (uM)", "DO (uM)",
+    "source", "name", "cruise", "otype",
+]
+keep_cols = [col for col in keep_cols if col in obs_to_save.columns]
+obs_to_save = obs_to_save.loc[:, keep_cols].copy()
+
+# Do not drop rows merely because one measurement is missing; retain rows if
+# any selected measurement is present. Adjust this list to your use case.
+measurement_cols = [
+    col for col in [
+        "sea_water_temperature", "sea_water_practical_salinity",
+        "Chl (mg m-3)", "mole_concentration_of_nitrate_in_sea_water",
+        "mass_concentration_of_oxygen_in_sea_water", "DO (uM)",
+        "DO (umol kg-1)",
+    ] if col in obs_to_save.columns
+]
+if measurement_cols:
+    obs_to_save = obs_to_save.loc[obs_to_save[measurement_cols].notna().any(axis=1)].copy()
+
+print("\nPruned shape:", obs_to_save.shape)
+print("Retained columns:", obs_to_save.columns.tolist())
+
+# %% Save via parquet
+out_file = Path(f"ORCA_{StationName}_qc.parquet")
+
+# "index" is your observation ID column; index=False refers to the pandas index.
+obs_to_save.to_parquet(
+    out_file,
+    engine="pyarrow",
+    compression="zstd",
+    compression_level=6,
+    index=False,
+)
+
+print(f"Saved {len(obs_to_save):,} rows to {out_file}")
+print(f"File size: {out_file.stat().st_size / 1e6:.1f} MB")
 
