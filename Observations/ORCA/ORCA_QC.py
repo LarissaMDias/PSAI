@@ -3,8 +3,36 @@
 """
 Created on Thu Oct 29 16:02:48 2026
 
+Data obtained from: Northwest Environmental Moorings ERDDAP
+https://nwem.apl.uw.edu/erddap/index.html
+-select Data as ORCA{#} - {Station Name}: L1 Profile Data
+ *L1 is the original profile data, ungridded
+-use the Table DAP Data option
+-select the following:
+ --buoy_name
+ --longitude (buoy longitude, degrees_east)
+ --latitude (buoy latitude, degrees_north)
+ --sample_number
+ --cast_number
+ --time (Cast Time, UTC)
+ --sample_time
+ --sea_water_temperature (degree_C)
+ --sea_water_temperature_qc_agg
+ --sea_water_practical_salinity (PSU)
+ --sea_water_practical_salinity_qc_agg
+ --depth (m)
+ --mass_concentration_of_chlorophyll_a_in_sea_water (mg * m-3)
+ --mass_concentration_of_chlorophyll_a_in_sea_water_qc_agg
+ --mole_concentration_of_nitrate_in_sea_water (umol * kg-1)
+ --mole_concentration_of_nitrate_in_sea_water_qc_agg
+ --mass_concentration_of_oxygen_in_sea_water (mg * L^-1)
+ --mass_concentration_of_oxygen_in_sea_water_qc_agg
+-save as .ncCF (NetCDF-3 CF Discrete Sampling Geometries file) file
+-rename as "orca_{2-letter station abbreviation}_orig.nc"
+
 Quality control of ORCA buoy data. Buoy names, longitude, latitude, and station
-names are as follows.
+names are as follows. Please see the affiliated QC manual for further 
+information.
 
 Carr Inlet, -122.73000, 47.28000, 'CI'
 Dabob Bay, -122.80292, 47.80342, 'DB'
@@ -15,21 +43,25 @@ Twanoh, -123.00833333, 47.375, 'TW'
 
 Data are as follows; please note that data are gridded to pre-defined pressure
 levels through interpolation; missing values are -555:
-    cast_start_time - start time of the cast, number of seconds since 
-        1970-01-01T00:00:00Z in UTC; each cast is a depth profile / downcast
-    depth (z) - down is positive in m
-    cast_num - number of the sample for a specific cast
-    sample_time - time coordinate of observation based on number of seconds 
-        since 01-01-1970 00:00:00 in UTC; better for matching with LiveOcean
-    sea_water_temperature - degree C
-    sea_water_temperature_qc_aggregate - QARTOD Aggregate flag of 1, 2, 3, 4, 9
-    sea_water_practical_salinity and sea_water_practical_salinity_qc_aggregate
+  --buoy_name
+  --longitude (buoy longitude, degrees_east)
+  --latitude (buoy latitude, degrees_north)
+  --sample_number; sample within a cast
+  --cast_num; cast/profile
+  --cast_start_time; UTC start time of the given cast profile in seconds 
+    since 1970-01-01T00:00:00Z    
+  --sample_time; time of cast samples in UTC seconds since 1970-01-01T00:00:00Z
+  --depth (z); down is positive from sea surface in m
+  --cast_number; number of the cast for a specific buoy    
+  --sea_water_temperature; degree C
+  --sea_water_temperature_qc_aggregate; QARTOD Aggregate flag of 1, 2, 3, 4, 9
+  --sea_water_practical_salinity and sea_water_practical_salinity_qc_aggregate
         - see above for flag info; same as for temperature
-    mass_concentration_of_chlorophyll_a_in_sea_water - based upon fluoroescence 
+  --mass_concentration_of_chlorophyll_a_in_sea_water; based upon fluoroescence 
         taken from fluorometer in mg m-3; affiliated _qc_aggregate
-    mole_concentration_of_nitrate_in_sea_water - Molar concentration of NO3- in 
+  --mole_concentration_of_nitrate_in_sea_water; Molar concentration of NO3- in 
         umol kg-1; affiliated _qc_aggregate
-    mass_concentration_of_oxygen_in_sea_water - concentration of dissolved 
+  --mass_concentration_of_oxygen_in_sea_water; concentration of dissolved 
         oxygen in water in mg L-1; affilicated _qc_aggregate
     
 QC flags are as follows:
@@ -64,16 +96,24 @@ print(list(ds.data_vars))
 print("\nCoordinates:")
 print(list(ds.coords))
 
-for name in ["cast_start_time", "cast_end_time", "time", "sample_time",
-             "profile_direction", "direction"]:
-    if name in ds:
-        print(name)
-        print(ds[name])
-        
-print(ds["sea_water_temperature"].dims)
-print(ds["sea_water_temperature"].shape)
+measurement_vars = [
+    "sea_water_temperature",
+    "sea_water_practical_salinity",
+    "mass_concentration_of_chlorophyll_a_in_sea_water",
+    "mole_concentration_of_nitrate_in_sea_water",
+    "mass_concentration_of_oxygen_in_sea_water",
+]
 
+for name in measurement_vars:
+    values = ds[name]
+    missing = values.isnull() | ~np.isfinite(values) | values.isin([-555, -127])
+    print(
+        f"{name}: {int(missing.sum().item()):,} missing/invalid "
+        f"of {values.size:,} ({100 * missing.mean().item():.1f}%)"
+    )
 
+print("\nDataset title:", ds.attrs.get("title"))
+print("Global attributes:", list(ds.attrs))
 # %% First get rid of any poor quality flags
 # Provided for salinity, chlorophyll, NO3, DO, and temperature. Bad data has 
 # already been removed during gridding, but we want to also remove suspect
@@ -91,17 +131,66 @@ variables = [
     "mass_concentration_of_oxygen_in_sea_water",
 ]
 
-pair_dims = ("cast_start_time", "depth")
+for name in variables + [
+    "cast_number", "sample_number", "time", "sample_time", "depth"
+]:
+    if name in ds:
+        print(name, ds[name].dims, ds[name].shape)
 
-# Create a row-major ordering number for every cast_start_time/depth cell 
-# combination
-pair_order = np.arange(
-    ds.sizes["cast_start_time"] * ds.sizes["depth"], dtype=np.int64
-).reshape(ds.sizes["cast_start_time"], ds.sizes["depth"])
-ds = ds.assign_coords(_pair_order=(pair_dims, pair_order))
+print(dict(ds.sizes))
+
+# Apply aggregate QC: retain measurements with QC flag 1.
+for variable in variables:
+    qc_variable = f"{variable}_qc_agg"
+    if variable not in ds or qc_variable not in ds:
+        raise KeyError(f"Missing field: {variable} or {qc_variable}")
+
+    valid = (
+        (ds[qc_variable] == 1)
+        & ds[variable].notnull()
+        & ~ds[variable].isin([-555, -127])
+    )
+    ds[variable] = ds[variable].where(valid)
+
+# Select measurements, matching QC fields, and L1 identifiers/metadata.
+qc_variables = [f"{variable}_qc_agg" for variable in variables]
+fields = variables + qc_variables + [
+    "buoy_name",
+    "longitude",
+    "latitude",
+    "cast_number",
+    "sample_number",
+    "time",         # cast start time
+    "sample_time",  # time of individual sample
+    "depth",
+]
+
+missing = [name for name in fields if name not in ds.variables and name not in ds.coords]
+if missing:
+    raise KeyError(f"Missing expected fields: {missing}")
+
+obs = ds[fields].to_dataframe().reset_index()
+
+# Rename L1 fields to match the names used by the rest of your script.
+obs = obs.rename(columns={
+    "time": "cast_start_time",
+    "sample_time": "time",
+    "depth": "z",
+    "longitude": "lon",
+    "latitude": "lat",
+})
+
+obs["time"] = pd.to_datetime(obs["time"], utc=True, errors="coerce")
+obs["cast_start_time"] = pd.to_datetime(
+    obs["cast_start_time"], utc=True, errors="coerce"
+)
+obs["year"] = obs["time"].dt.year
+
+# Unique ID for each dataframe row. Retain cast_number/sample_number as source IDs.
+obs["index"] = np.arange(len(obs), dtype=np.int64)
 
 for variable in variables:
-    qc_variable = f"{variable}_qc_aggregate"
+    qc_variable = f"{variable}_qc_agg"
     if variable not in ds or qc_variable not in ds:
         raise KeyError(f"Missing measurement or QC variable: {variable} / {qc_variable}")
 
@@ -138,22 +227,50 @@ for variable in variables:
 # Handling time first, which is already datetimeUTC but needs timezone-
 # awareness
 
+print(ds.sizes)
+print("temperature dimensions:", ds["sea_water_temperature"].dims)
+
+qc_columns = [f"{v}_qc_agg" for v in variables]
+
+keep_columns = variables + qc_columns + [
+    "buoy_name",
+    "longitude",
+    "latitude",
+    "sample_number",
+    "cast_number",
+    "time",         # cast start time in this L1 file
+    "sample_time",  # individual sample time
+    "depth",
+]
+
+missing = [c for c in keep_columns if c not in ds.variables and c not in ds.coords]
+if missing:
+    raise KeyError(f"Missing expected L1 fields: {missing}")
+
 obs = (
-    ds[variables + ["sample_time", "depth", "_pair_order"]]
+    ds[keep_columns]
     .to_dataframe()
     .reset_index()
-    .rename(columns={
-        "mass_concentration_of_chlorophyll_a_in_sea_water": "Chl (mg m-3)",
-        "sample_time": "time",
-        "depth": "z",
-        "_pair_order": "index",
-    })
 )
+
+# Preserve cast time, and use sample_time as the observation time.
+obs = obs.rename(columns={
+    "time": "cast_start_time",
+    "sample_time": "time",
+    "depth": "z",
+    "longitude": "lon",
+    "latitude": "lat",
+})
+
 obs["time"] = pd.to_datetime(obs["time"], utc=True)
 obs["cast_start_time"] = pd.to_datetime(obs["cast_start_time"], utc=True)
-
 obs["time"] = obs["time"].fillna(obs["cast_start_time"])
 obs["year"] = obs["time"].dt.year
+
+# Unique dataframe row ID; keep cast_number and sample_number too.
+obs["index"] = np.arange(len(obs), dtype=np.int64)
+
+
 
 station_coords = {
     "CI": (-122.73000, 47.28000),
@@ -248,7 +365,7 @@ for col, (low, high) in bounds.items():
 raw = xr.open_dataset(FileName, engine="scipy")
 
 nitrate = raw["mole_concentration_of_nitrate_in_sea_water"]
-nitrate_qc = raw["mole_concentration_of_nitrate_in_sea_water_qc_aggregate"]
+nitrate_qc = raw["mole_concentration_of_nitrate_in_sea_water_qc_agg"]
 
 print("Finite nitrate values:", int(np.isfinite(nitrate).sum()))
 print("QC flag counts:")
