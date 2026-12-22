@@ -80,9 +80,10 @@ import pandas as pd
 import gsw
 import matplotlib.pyplot as plt
 from PyESPER.mixed import mixed
+from pathlib import Path
 
 # First find the NetCDF3 file, which was previously downloaded from ERDDAP
-StationName = "DB" # choose any station abbreviation here
+StationName = "CI" # choose any station abbreviation here
 
 script_dir = Path(__file__).resolve().parent
 FileName = script_dir / "Original_ORCA_data" / f"orca_{StationName}_orig.nc"
@@ -114,15 +115,15 @@ for name in measurement_vars:
 
 print("\nDataset title:", ds.attrs.get("title"))
 print("Global attributes:", list(ds.attrs))
+
 # %% First get rid of any poor quality flags
 # Provided for salinity, chlorophyll, NO3, DO, and temperature. Bad data has 
 # already been removed during gridding, but we want to also remove suspect
 # data  or -127, -555 flags
 
-output_file = f"ORCA_{StationName}_qc_filtered.nc"
+# Apply QC only where a matching aggregate-QC field exists, then build a
+# sample-level dataframe without expanding profile/timeseries dimensions.
 
-# data_df: measurement data; qc_df: corresponding QC flags in matching row 
-# order
 variables = [
     "sea_water_temperature",
     "sea_water_practical_salinity",
@@ -131,19 +132,22 @@ variables = [
     "mass_concentration_of_oxygen_in_sea_water",
 ]
 
-for name in variables + [
-    "cast_number", "sample_number", "time", "sample_time", "depth"
-]:
-    if name in ds:
-        print(name, ds[name].dims, ds[name].shape)
+qc_suffix = "_qc_agg"
+qc_pass_variables = []
+qc_columns = []
+skipped_variables = []
 
-print(dict(ds.sizes))
-
-# Apply aggregate QC: retain measurements with QC flag 1.
+# Apply QC where a matching aggregate flag exists.
 for variable in variables:
+    if variable not in ds:
+        print(f"Skipping missing measurement: {variable}")
+        continue
+
     qc_variable = f"{variable}_qc_agg"
-    if variable not in ds or qc_variable not in ds:
-        raise KeyError(f"Missing field: {variable} or {qc_variable}")
+    if qc_variable not in ds:
+        print(f"No {qc_variable}; retaining {variable} as NaN for consistency.")
+        ds[variable] = ds[variable].where(False)
+        continue
 
     valid = (
         (ds[qc_variable] == 1)
@@ -152,58 +156,60 @@ for variable in variables:
     )
     ds[variable] = ds[variable].where(valid)
 
-# Select measurements, matching QC fields, and L1 identifiers/metadata.
-qc_variables = [f"{variable}_qc_agg" for variable in variables]
-fields = variables + qc_variables + [
-    "buoy_name",
-    "longitude",
-    "latitude",
-    "cast_number",
-    "sample_number",
-    "time",         # cast start time
-    "sample_time",  # time of individual sample
-    "depth",
+# Convert only sample-level fields to a dataframe.
+sample_fields = [
+    name for name in (
+        variables
+        + [f"{v}_qc_agg" for v in variables]
+        + ["sample_number", "sample_time", "time", "depth"]
+    )
+    if name in ds
 ]
 
-missing = [name for name in fields if name not in ds.variables and name not in ds.coords]
-if missing:
-    raise KeyError(f"Missing expected fields: {missing}")
+obs = ds[sample_fields].to_dataframe().reset_index()
 
-obs = ds[fields].to_dataframe().reset_index()
+# Attach profile-level cast IDs to their samples using the CF ragged-array row sizes.
+row_sizes = np.asarray(ds["rowSize"].values, dtype=np.int64)
+cast_numbers = np.asarray(ds["cast_number"].values)
 
-# Rename L1 fields to match the names used by the rest of your script.
+if row_sizes.sum() != len(obs):
+    raise ValueError(
+        f"Profile row sizes total {row_sizes.sum()}, "
+        f"but dataframe has {len(obs)} rows."
+    )
+
+obs["cast_number"] = np.repeat(cast_numbers, row_sizes)
+
+# Rename to the names used downstream.
 obs = obs.rename(columns={
     "time": "cast_start_time",
     "sample_time": "time",
     "depth": "z",
-    "longitude": "lon",
-    "latitude": "lat",
 })
 
 obs["time"] = pd.to_datetime(obs["time"], utc=True, errors="coerce")
 obs["cast_start_time"] = pd.to_datetime(
     obs["cast_start_time"], utc=True, errors="coerce"
 )
+obs["time"] = obs["time"].fillna(obs["cast_start_time"])
 obs["year"] = obs["time"].dt.year
-
-# Unique ID for each dataframe row. Retain cast_number/sample_number as source IDs.
 obs["index"] = np.arange(len(obs), dtype=np.int64)
 
-for variable in variables:
-    qc_variable = f"{variable}_qc_agg"
-    if variable not in ds or qc_variable not in ds:
-        raise KeyError(f"Missing measurement or QC variable: {variable} / {qc_variable}")
+# Guarantee nitrate columns exist for downstream code, even when unavailable.
+nitrate = "mole_concentration_of_nitrate_in_sea_water"
+if nitrate not in obs or f"{nitrate}_qc_agg" not in obs:
+    obs[nitrate] = np.nan
+obs["NO3 (uM)"] = np.nan
 
-    valid = (
-        (ds[qc_variable] == 1)
-        & ds[variable].notnull()
-        & ~ds[variable].isin([-555, -127])
-    )
-    ds[variable] = ds[variable].where(valid)
+print("Dataframe rows:", len(obs))
+print("Dataframe columns:", list(obs.columns))
+# %% Check the timespan of the profile
 
-# Save here if desired
-# ds.to_netcdf(output_file)
-# ds.close()
+obs["time"] = pd.to_datetime(obs["time"], utc=True)
+
+print("Observation time range:", obs["time"].min(), "to", obs["time"].max())
+print("Unique casts by year:")
+print(obs.groupby(obs["time"].dt.year)["cast_number"].nunique())
 # %% Unit conversions
 # Needed | Have:
 # time (datetime UTC) | sample_time (datetime64[ns], UTC when decoded)
@@ -226,51 +232,6 @@ for variable in variables:
     
 # Handling time first, which is already datetimeUTC but needs timezone-
 # awareness
-
-print(ds.sizes)
-print("temperature dimensions:", ds["sea_water_temperature"].dims)
-
-qc_columns = [f"{v}_qc_agg" for v in variables]
-
-keep_columns = variables + qc_columns + [
-    "buoy_name",
-    "longitude",
-    "latitude",
-    "sample_number",
-    "cast_number",
-    "time",         # cast start time in this L1 file
-    "sample_time",  # individual sample time
-    "depth",
-]
-
-missing = [c for c in keep_columns if c not in ds.variables and c not in ds.coords]
-if missing:
-    raise KeyError(f"Missing expected L1 fields: {missing}")
-
-obs = (
-    ds[keep_columns]
-    .to_dataframe()
-    .reset_index()
-)
-
-# Preserve cast time, and use sample_time as the observation time.
-obs = obs.rename(columns={
-    "time": "cast_start_time",
-    "sample_time": "time",
-    "depth": "z",
-    "longitude": "lon",
-    "latitude": "lat",
-})
-
-obs["time"] = pd.to_datetime(obs["time"], utc=True)
-obs["cast_start_time"] = pd.to_datetime(obs["cast_start_time"], utc=True)
-obs["time"] = obs["time"].fillna(obs["cast_start_time"])
-obs["year"] = obs["time"].dt.year
-
-# Unique dataframe row ID; keep cast_number and sample_number too.
-obs["index"] = np.arange(len(obs), dtype=np.int64)
-
-
 
 station_coords = {
     "CI": (-122.73000, 47.28000),
@@ -301,6 +262,22 @@ obs["CT"] = gsw.CT_from_t(
     p,                                                   # pressure, dbar
 )
 
+# Convert oxygen from mg/L to µmol/L, then to µmol/kg.
+obs["DO (uM)"] = (
+    pd.to_numeric(obs["mass_concentration_of_oxygen_in_sea_water"], errors="coerce")
+    * 1000 / 31.998
+)
+
+rho = gsw.rho(
+    obs["SA"].to_numpy(dtype=float),
+    obs["CT"].to_numpy(dtype=float),
+    p,
+)
+
+obs["DO (umol kg-1)"] = obs["DO (uM)"] * 1000 / rho
+
+print("Finite DO (umol kg-1):", np.isfinite(obs["DO (umol kg-1)"]).sum())
+
 rho = gsw.rho(
     obs["SA"].to_numpy(dtype=float),
     obs["CT"].to_numpy(dtype=float),
@@ -316,6 +293,9 @@ obs["NO3 (uM)"] = (
 obs["DO (uM)"] = (
     obs["mass_concentration_of_oxygen_in_sea_water"] * 1000 / 31.998
 )
+
+obs["Chl (mg m-3)"] = obs["mass_concentration_of_chlorophyll_a_in_sea_water"]
+
 # %% Check for unphysical values and NaNs
 
 # Broad screening ranges for review, not automatic rejection criteria.
@@ -328,7 +308,7 @@ bounds = {
     "DO (uM)": (0, 625),
     "SA": (0, 42),                            # g/kg
     "CT": (-2.5, 35),                         # deg C
-    "z": (0, 110),                            # positive-down depth, m
+    "z": (0, 1000),                            # positive-down depth, m
 }
 
 rows = []
@@ -359,6 +339,8 @@ for col, (low, high) in bounds.items():
         display_cols = [c for c in ["index", "time", "z", "lon", "lat", col] if c in obs.columns]
         print(obs.loc[bad, display_cols].head(20).to_string(index=False))
         
+# %%
+
 
 # Double checking nitrate, where all were NaN's. Change this as needed for 
 # different floats
@@ -382,16 +364,19 @@ print("Finite nitrate with finite SA and CT:",
 # those measurements
 # %% Duplicate sample check, same time and depth per station
 
-valid_obs = obs.dropna(subset=["time", "z"])
-dup_mask = valid_obs.duplicated(subset=["time", "z"], keep=False)
+valid_obs = obs.dropna(subset=["time", "z", "cast_number"])
+dup_mask = valid_obs.duplicated(
+    subset=["cast_number", "time", "z"], keep=False
+)
 
 print("Rows in duplicate groups:", int(dup_mask.sum()))
 print(
     "Duplicate groups:",
-    valid_obs.loc[dup_mask].groupby(["time", "z"]).ngroups
+    valid_obs.loc[dup_mask]
+    .groupby(["cast_number", "time", "z"]).ngroups
 )
 # %% Check for spikes and temporal consistency by examining points > 10 standard
-# deviations from the median for each variable
+# deviations from the median for each variable, within binned depths
 
 """
 This screens one calendar year at a time and
@@ -413,7 +398,7 @@ def screen_spikes_by_depth(
     data = data.loc[data["time"].dt.year.eq(year)]
     results = []
 
-    def rolling_mad(values): # mean absolute deviation, less influenced by extremes than SD
+    def rolling_mad(values): # median absolute deviation, less influenced by extremes than SD
         median = np.median(values)
         return np.median(np.abs(values - median))
 
@@ -438,8 +423,12 @@ def screen_spikes_by_depth(
             lambda s: s.rolling(window, center=True, min_periods=min_periods)
                       .apply(rolling_mad, raw=True)
         )
-        robust_z = (work[variable] - local_median).abs() / (1.4826 * local_mad)
-        candidate = robust_z.gt(threshold) & robust_z.notna()
+        denominator = 1.4826 * local_mad
+        robust_z = (work[variable] - local_median).abs() / denominator.where(
+            denominator > 0
+        )
+
+        candidate = robust_z.gt(threshold) & np.isfinite(robust_z)
 
         flagged = work.loc[candidate].copy()
         if not flagged.empty:
@@ -511,8 +500,8 @@ print(candidates.head(30).to_string(index=False))
 # re-run %matplotlib qt in the console for interactive plots on variable 
 # (variables_plot), year of interest only (years_plot)!
 
-years_plot =  [2011] # years
-variables_plot =  ["DO (uM)"] # variables_to_screen
+years_plot =  years #[2011]
+variables_plot =  variables_to_screen #["DO (uM)"]
 
 for plot_year in years_plot:
     plot_data = obs.loc[
@@ -605,173 +594,172 @@ for plot_year in years_plot:
 #    raise ValueError(f"Expected one matching row; found {mask.sum()}")
 
 #obs.loc[mask, chl_col] = np.nan
+
 # %% Compare to PyESPER estimates
 
-# Replace the single-depth ESPER comparison section with this.
 # Assumes obs already contains year, z, lon, lat, SA, CT, original salinity,
 # original temperature, and DO (uM); numpy, pandas, gsw, and mixed are available.
 
 # Build one ESPER prediction for every year-depth combination, using annual
-# mean original salinity and temperature at that same depth.
+# mean original salinity and temperature at that same depth. Bins sample depth, 
+# averages within each cast, and compare annual oxygen with ESPER estmate for 
+# matching year and depth bin
+
 predictor_cols = {
     "salinity": "sea_water_practical_salinity",
     "temperature": "sea_water_temperature",
 }
+oxygen_col = "DO (umol kg-1)"
+depth_bin_width = 5  # m; adjust after reviewing cast coverage and sampling
 
+# Make sure the essential fields exist and are numeric.
+required = [
+    "year", "cast_number", "z", oxygen_col,
+    *predictor_cols.values(),
+]
+missing = [col for col in required if col not in obs.columns]
+if missing:
+    raise KeyError(f"obs is missing required columns: {missing}")
+
+samples = obs[required].copy()
+for col in ["year", "z", oxygen_col, *predictor_cols.values()]:
+    samples[col] = pd.to_numeric(samples[col], errors="coerce")
+samples = samples.loc[
+    samples["year"].notna()
+    & samples["cast_number"].notna()
+    & np.isfinite(samples["z"])
+    & (samples["z"] >= 0)
+].copy()
+samples["year"] = samples["year"].astype(int)
+
+# Bin irregular L1 sample depths. For example, 0.5 m bins have centers
+# 0.25, 0.75, 1.25 m, etc.
+samples["depth_bin"] = (
+    np.floor(samples["z"] / depth_bin_width) * depth_bin_width
+    + depth_bin_width / 2
+)
+
+# First average within each cast and depth bin so casts contribute equally,
+# rather than casts with more 4-Hz samples receiving more weight.
+cast_bin = (
+    samples.groupby(["year", "cast_number", "depth_bin"], as_index=False)
+    .agg(
+        salinity=(predictor_cols["salinity"], "mean"),
+        temperature=(predictor_cols["temperature"], "mean"),
+        observed_oxygen=(oxygen_col, "mean"),
+        n_oxygen_samples=(oxygen_col, "count"),
+    )
+)
+
+# Annual predictor means for each depth bin; one prediction per year-bin.
 prediction_grid = (
-    obs.dropna(subset=["year", "z"])
-    .groupby(["year", "z"], as_index=False)[list(predictor_cols.values())]
-    .mean()
-    .dropna(subset=list(predictor_cols.values()))
-    .sort_values(["year", "z"])
+    cast_bin.groupby(["year", "depth_bin"], as_index=False)
+    .agg(
+        salinity=("salinity", "mean"),
+        temperature=("temperature", "mean"),
+        n_casts=("cast_number", "nunique"),
+    )
+    .dropna(subset=["salinity", "temperature"])
+    .sort_values(["year", "depth_bin"])
     .reset_index(drop=True)
 )
 
-lon = obs["lon"].dropna().iloc[0]
-lat = obs["lat"].dropna().iloc[0]
-
+lon = float(obs["lon"].dropna().iloc[0])
+lat = float(obs["lat"].dropna().iloc[0])
 OutputCoordinates = {
     "longitude": [lon] * len(prediction_grid),
     "latitude": [lat] * len(prediction_grid),
-    "depth": prediction_grid["z"].astype(float).tolist(),
+    "depth": prediction_grid["depth_bin"].astype(float).tolist(),
 }
-
 PredictorMeasurements = {
-    key: prediction_grid[column].tolist()
-    for key, column in predictor_cols.items()
+    "salinity": prediction_grid["salinity"].astype(float).tolist(),
+    "temperature": prediction_grid["temperature"].astype(float).tolist(),
 }
-
-# EstDates must align one-for-one with the coordinate/predictor rows.
 EstDates_for_predictions = prediction_grid["year"].astype(int).tolist()
+
+
+esper_data_path = Path(
+    "/Users/lara/Documents/Python/FinalPackage_0708/PyESPER/PyESPER/data"
+)
 
 Estimates, Uncertainties = mixed(
     ["oxygen"],
+    str(esper_data_path),
     OutputCoordinates,
     PredictorMeasurements,
     EstDates=EstDates_for_predictions,
     Equations=[8],
 )
-print("Prediction rows:", len(prediction_grid))
-print(prediction_grid[
-    ["year", "z", "sea_water_practical_salinity", "sea_water_temperature"]
-].head(10).to_string(index=False))
 
-for col in ["year", "z", "sea_water_practical_salinity", "sea_water_temperature"]:
-    values = pd.to_numeric(prediction_grid[col], errors="coerce")
-    finite = values[np.isfinite(values)]
-    print(
-        col,
-        "finite:", len(finite),
-        "min:", finite.min() if len(finite) else None,
-        "max:", finite.max() if len(finite) else None,
-    )
-est = np.asarray(Estimates["oxygen8"], dtype=float)
-unc = np.asarray(Uncertainties["oxygen8"], dtype=float)
-print("Finite estimates:", np.isfinite(est).sum(), "of", est.size) # sanity check
-print("Finite uncertainties:", np.isfinite(unc).sum(), "of", unc.size)
-
+# PyESPER returns equation-specific values inside dictionaries.
+est = np.asarray(Estimates["oxygen8"], dtype=float).reshape(-1)
+unc = np.asarray(Uncertainties["oxygen8"], dtype=float).reshape(-1)
 if est.size != len(prediction_grid) or unc.size != len(prediction_grid):
     raise ValueError(
-        "Expected one oxygen estimate and uncertainty per year-depth row; "
-        f"got {est.size} estimates and {unc.size} uncertainties for "
-        f"{len(prediction_grid)} rows. Shapes: Estimates={np.shape(Estimates)}, "
-        f"Uncertainties={np.shape(Uncertainties)}"
+        f"Expected {len(prediction_grid)} estimates/uncertainties; "
+        f"got {est.size} and {unc.size}."
     )
-
 prediction_grid["estimate"] = est
 prediction_grid["uncertainty"] = unc
+print("Finite estimates:", int(np.isfinite(est).sum()), "of", est.size)
+print("Finite uncertainties:", int(np.isfinite(unc).sum()), "of", unc.size)
 
-# Convert observed oxygen from umol/L to umol/kg to match ESPER units.
-p_obs = gsw.p_from_z(-obs["z"].to_numpy(dtype=float), obs["lat"].to_numpy(dtype=float))
-rho_obs = gsw.rho(
-    obs["SA"].to_numpy(dtype=float),
-    obs["CT"].to_numpy(dtype=float),
-    p_obs,
-)
-obs["DO (umol kg-1)"] = obs["DO (uM)"].to_numpy(dtype=float) * 1000 / rho_obs
-
-# Attach the relevant year-depth estimate to every observation at that cell.
-comparison = obs.merge(
-    prediction_grid[["year", "z", "estimate", "uncertainty"]],
-    on=["year", "z"],
-    how="left",
-    validate="many_to_one",
-)
-comparison["difference"] = (
-    comparison["DO (umol kg-1)"] - comparison["estimate"]
-)
-comparison["uncertainties_away"] = (
-    comparison["difference"].abs() / comparison["uncertainty"]
-)
-
-far_observations = comparison.loc[
-    np.isfinite(comparison["DO (umol kg-1)"])
-    & np.isfinite(comparison["uncertainties_away"])
-    & (comparison["uncertainty"] > 0)
-    & (comparison["uncertainties_away"] > 10)
-].copy()
-
-print(
-    far_observations[
-        ["index", "time", "z", "DO (umol kg-1)", "estimate",
-         "uncertainty", "difference", "uncertainties_away"]
-    ].to_string(index=False)
-)
-
-obs_col = "DO (umol kg-1)"
-
-# Mean observed oxygen at each year-depth combination
-mean_obs = (
-    obs.loc[
-        np.isfinite(obs[obs_col])
-        & obs["year"].notna()
-        & obs["z"].notna()
-    ]
-    .groupby(["year", "z"], as_index=False)
+# Compare annual mean observed oxygen (averaged equally across casts) with
+# the matching year-depth-bin estimate.
+mean_observed = (
+    cast_bin.groupby(["year", "depth_bin"], as_index=False)
     .agg(
-        mean_observed=(obs_col, "mean"),
-        n_observations=(obs_col, "count"),
+        mean_observed=("observed_oxygen", "mean"),
+        n_casts_with_oxygen=("observed_oxygen", "count"),
     )
 )
-
-# Round depth keys to avoid mismatches from floating-point representation.
-mean_obs["year"] = mean_obs["year"].astype(int)
-mean_obs["z_key"] = mean_obs["z"].round(3)
-
-estimates = prediction_grid[
-    ["year", "z", "estimate", "uncertainty"]
-].copy()
-estimates["year"] = estimates["year"].astype(int)
-estimates["z_key"] = estimates["z"].round(3)
-
-# Require one ESPER prediction per year-depth combination.
-if estimates.duplicated(["year", "z_key"]).any():
-    raise ValueError("prediction_grid has duplicate year-depth predictions.")
-
-comparison = mean_obs.merge(
-    estimates[["year", "z_key", "estimate", "uncertainty"]],
-    on=["year", "z_key"],
+mean_comparison = mean_observed.merge(
+    prediction_grid[
+        ["year", "depth_bin", "estimate", "uncertainty", "n_casts"]
+    ],
+    on=["year", "depth_bin"],
     how="left",
     validate="one_to_one",
 )
-
-comparison["difference"] = comparison["mean_observed"] - comparison["estimate"]
-comparison["uncertainties_away"] = (
-    comparison["difference"].abs() / comparison["uncertainty"]
+mean_comparison["difference"] = (
+    mean_comparison["mean_observed"] - mean_comparison["estimate"]
+)
+mean_comparison["uncertainties_away"] = (
+    mean_comparison["difference"].abs() / mean_comparison["uncertainty"]
 )
 
-more_than_5 = comparison.loc[
-    np.isfinite(comparison["uncertainties_away"])
-    & (comparison["uncertainty"] > 0)
-    & (comparison["uncertainties_away"] > 5)
-].sort_values(["year", "z"])
+more_than_5 = mean_comparison.loc[
+    np.isfinite(mean_comparison["mean_observed"])
+    & np.isfinite(mean_comparison["estimate"])
+    & np.isfinite(mean_comparison["uncertainties_away"])
+    & (mean_comparison["uncertainty"] > 0)
+    & (mean_comparison["uncertainties_away"] > 5)
+].sort_values(["year", "depth_bin"])
 
 print(
     more_than_5[
-        ["year", "z_key", "n_observations", "mean_observed",
+        ["year", "depth_bin", "n_casts_with_oxygen", "mean_observed",
          "estimate", "uncertainty", "difference", "uncertainties_away"]
     ].to_string(index=False)
 )
+
+# Optional: attach each sample to its year-depth-bin estimate for review.
+samples_with_estimates = samples.merge(
+    prediction_grid[
+        ["year", "depth_bin", "estimate", "uncertainty"]
+    ],
+    on=["year", "depth_bin"],
+    how="left",
+    validate="many_to_one",
+)
+samples_with_estimates["difference"] = (
+    samples_with_estimates[oxygen_col] - samples_with_estimates["estimate"]
+)
+samples_with_estimates["uncertainties_away"] = (
+    samples_with_estimates["difference"].abs()
+    / samples_with_estimates["uncertainty"]
+)
+
 # %% Inspect erroneous profiles and casts, as needed
 
 year_check = 2025
