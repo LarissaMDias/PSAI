@@ -215,6 +215,63 @@ obs["time"] = pd.to_datetime(obs["time"], utc=True)
 print("Observation time range:", obs["time"].min(), "to", obs["time"].max())
 print("Unique casts by year:")
 print(obs.groupby(obs["time"].dt.year)["cast_number"].nunique())
+# %% In case of weird years:
+
+# Normalize timestamps before checking years.
+for col in ["time", "cast_start_time"]:
+    obs[col] = pd.to_datetime(obs[col], utc=True, errors="coerce")
+
+print("Rows with sample time in 1970:",
+      int(obs["time"].dt.year.eq(1970).sum()))
+print("Rows with cast start in 1970:",
+      int(obs["cast_start_time"].dt.year.eq(1970).sum()))
+
+# Casts where either timestamp is in 1970.
+mask_1970 = (
+    obs["time"].dt.year.eq(1970)
+    | obs["cast_start_time"].dt.year.eq(1970)
+)
+suspect = obs.loc[mask_1970].copy()
+
+# Summarize each affected cast.
+summary_1970 = (
+    suspect.groupby("cast_number", dropna=False)
+    .agg(
+        rows=("index", "size"),
+        sample_time_min=("time", "min"),
+        sample_time_max=("time", "max"),
+        cast_time_min=("cast_start_time", "min"),
+        cast_time_max=("cast_start_time", "max"),
+        sample_number_min=("sample_number", "min"),
+        sample_number_max=("sample_number", "max"),
+        depth_min=("z", "min"),
+        depth_max=("z", "max"),
+    )
+    .sort_values("cast_time_min")
+)
+
+print("Affected casts:", len(summary_1970))
+print(summary_1970.to_string())
+# %% Remove mislabeled years
+
+obs["time"] = pd.to_datetime(obs["time"], utc=True, errors="coerce")
+obs["cast_start_time"] = pd.to_datetime(
+    obs["cast_start_time"], utc=True, errors="coerce"
+)
+
+bad_time = (
+    obs["time"].dt.year.eq(1970)
+    & obs["cast_start_time"].dt.year.eq(1970)
+)
+bad_casts = obs.loc[bad_time, "cast_number"].dropna().unique()
+
+print(f"Removing {len(bad_casts):,} casts")
+
+before = len(obs)
+obs = obs.loc[~obs["cast_number"].isin(bad_casts)].copy()
+print(f"Removed {before - len(obs):,} rows; {len(obs):,} remain")
+
+obs["year"] = obs["time"].dt.year
 # %% Unit conversions
 # Needed | Have:
 # time (datetime UTC) | sample_time (datetime64[ns], UTC when decoded)
@@ -313,7 +370,7 @@ bounds = {
     "DO (uM)": (0, 625),
     "SA": (0, 42),                            # g/kg
     "CT": (-2.5, 35),                         # deg C
-    "z": (0, 1000),                            # positive-down depth, m
+    "z": (0, 300),                            # positive-down depth, m
 }
 
 rows = []
@@ -366,6 +423,26 @@ for col, (low, high) in bounds.items():
 
 # SKIPPING internal consistency of carbonate chemistry for ORCA, which lacks 
 # those measurements
+
+chl_col = "Chl (mg m-3)"
+chl_qc = "mass_concentration_of_chlorophyll_a_in_sea_water_qc_agg"
+
+negative = pd.to_numeric(obs[chl_col], errors="coerce").lt(0)
+
+print("Negative chlorophyll observations:", int(negative.sum()))
+print("Range:", obs.loc[negative, chl_col].min(),
+      "to", obs.loc[negative, chl_col].max())
+
+if chl_qc in obs.columns:
+    print("QC flags for negative values:")
+    print(obs.loc[negative, chl_qc].value_counts(dropna=False))
+
+print(
+    obs.loc[negative, ["index", "time", "cast_number", "sample_number",
+                       "z", chl_col, chl_qc]]
+    .head(30)
+    .to_string(index=False)
+)
 # %% Duplicate sample check, same time and depth per station
 
 valid_obs = obs.dropna(subset=["time", "z", "cast_number"])
@@ -475,28 +552,43 @@ years = sorted(obs["time"].dropna().dt.year.unique())
 
 candidate_frames = []
 
-for year in years:
-    candidates_year = screen_spikes_by_depth(
-        obs,
-        variables=variables_to_screen,
-        year=year,
-        threshold=15.0,
-        window=30, # number adjacent points on the same depth level and year
-        min_periods=7,
-    )
-    if not candidates_year.empty:
-        candidate_frames.append(candidates_year)
+year_to_check = 2010  # change to the year you want to inspect
 
-candidates = (
-    pd.concat(candidate_frames, ignore_index=True)
-    if candidate_frames
-    else pd.DataFrame()
+candidates_year = screen_spikes_by_depth(
+    obs,
+    variables=variables_to_screen,
+    year=year_to_check,
+    threshold=15.0,
+    window=30,
+    min_periods=7,
 )
 
-print(candidates.head(30).to_string(index=False))
+print(candidates_year.head(30).to_string(index=False))
+
+
+#for year in years: UNHASH TO DO ALL YEARS
+#    candidates_year = screen_spikes_by_depth(
+#        obs,
+#        variables=variables_to_screen,
+#        year=year,
+#        threshold=15.0,
+#        window=30, # number adjacent points on the same depth level and year
+#        min_periods=7,
+#    )
+#    if not candidates_year.empty:
+#        candidate_frames.append(candidates_year)
+
+#candidates = (
+#    pd.concat(candidate_frames, ignore_index=True)
+#    if candidate_frames
+#    else pd.DataFrame()
+#)
+
+#print(candidates.head(30).to_string(index=False))
 
 # Optional: save flagged rows for manual review, change name below accordingly.
 # candidates.to_csv("ORCA_2024_spike_candidates.csv", index=False)
+# %% Figures
 
 # One figure per variable; gray points are all screened observations and
 # orange crosses are spike candidates. Points are colored by depth only via
@@ -504,7 +596,7 @@ print(candidates.head(30).to_string(index=False))
 # re-run %matplotlib qt in the console for interactive plots on variable 
 # (variables_plot), year of interest only (years_plot)!
 
-years_plot =  years #[2011]
+years_plot =  [2010] #years
 variables_plot =  variables_to_screen #["DO (uM)"]
 
 for plot_year in years_plot:
@@ -800,20 +892,29 @@ plt.tight_layout()
 plt.show()
 
 
-# Choose a cast from the current CI dataset.
-target_cast_number = (
-    obs.loc[obs["year"].eq(year_check), "cast_number"]
-    .dropna()
-    .iloc[0]
-)
+cast_bin["year"] = pd.to_numeric(cast_bin["year"], errors="coerce")
+cast_bin["cast_number"] = pd.to_numeric(cast_bin["cast_number"], errors="coerce")
+
+usable = cast_bin.loc[
+    cast_bin["year"].eq(year_check)
+    & np.isfinite(pd.to_numeric(cast_bin["observed_oxygen"], errors="coerce"))
+]
+
+print("Usable cast-bin rows:", len(usable))
+print("Usable casts:", usable["cast_number"].nunique())
+
+if usable.empty:
+    raise ValueError(
+        f"No finite cast-bin oxygen values for {year_check}. "
+        "Check cast_bin creation and its column names."
+    )
+
+# Pick the cast with the most valid oxygen depth bins.
+target_cast_number = usable.groupby("cast_number").size().idxmax()
 print("Inspecting cast:", target_cast_number)
 
 cast_profile = (
-    cast_bin.loc[
-        cast_bin["year"].eq(year_check)
-        & cast_bin["cast_number"].eq(target_cast_number)
-        & np.isfinite(cast_bin["observed_oxygen"])
-    ]
+    usable.loc[usable["cast_number"].eq(target_cast_number)]
     .sort_values("depth_bin")
     .copy()
 )
@@ -827,8 +928,11 @@ cast_profile = cast_profile.merge(
     cast_predictions,
     on="depth_bin",
     how="left",
-    validate="one_to_one",
+    validate="many_to_one",
 )
+
+print("Rows to plot:", len(cast_profile))
+print(cast_profile.head().to_string(index=False))
 
 fig, ax = plt.subplots(figsize=(6, 9))
 ax.plot(cast_profile["observed_oxygen"], cast_profile["depth_bin"],
