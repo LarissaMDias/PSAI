@@ -79,8 +79,13 @@ import numpy as np
 import pandas as pd
 import gsw
 import matplotlib.pyplot as plt
-from PyESPER.mixed import mixed
 from pathlib import Path
+import sys
+
+esper_checkout = Path.home() / "Documents/Python/FinalPackage_0708/PyESPER"
+sys.path.insert(0, str(esper_checkout))
+
+from PyESPER.mixed import mixed
 
 # First find the NetCDF3 file, which was previously downloaded from ERDDAP
 StationName = "CI" # choose any station abbreviation here
@@ -339,26 +344,25 @@ for col, (low, high) in bounds.items():
         display_cols = [c for c in ["index", "time", "z", "lon", "lat", col] if c in obs.columns]
         print(obs.loc[bad, display_cols].head(20).to_string(index=False))
         
-# %%
-
+# %% Check suspicious variables
 
 # Double checking nitrate, where all were NaN's. Change this as needed for 
 # different floats
-raw = xr.open_dataset(FileName, engine="scipy")
+#raw = xr.open_dataset(FileName, engine="scipy")
 
-nitrate = raw["mole_concentration_of_nitrate_in_sea_water"]
-nitrate_qc = raw["mole_concentration_of_nitrate_in_sea_water_qc_agg"]
+#nitrate = raw["mole_concentration_of_nitrate_in_sea_water"]
+#nitrate_qc = raw["mole_concentration_of_nitrate_in_sea_water_qc_agg"]
 
-print("Finite nitrate values:", int(np.isfinite(nitrate).sum()))
-print("QC flag counts:")
-print(nitrate_qc.to_series().value_counts(dropna=False).sort_index())
-print("Finite nitrate where QC == 1:",
-      int((np.isfinite(nitrate) & (nitrate_qc == 1)).sum()))
+#print("Finite nitrate values:", int(np.isfinite(nitrate).sum()))
+#print("QC flag counts:")
+#print(nitrate_qc.to_series().value_counts(dropna=False).sort_index())
+#print("Finite nitrate where QC == 1:",
+#      int((np.isfinite(nitrate) & (nitrate_qc == 1)).sum()))
 # There were 790 good QC nitrate measurements, checking overlap:
-no3 = obs["mole_concentration_of_nitrate_in_sea_water"]
-print("Finite nitrate:", no3.notna().sum())
-print("Finite nitrate with finite SA and CT:",
-      (no3.notna() & obs["SA"].notna() & obs["CT"].notna()).sum())
+#no3 = obs["mole_concentration_of_nitrate_in_sea_water"]
+#print("Finite nitrate:", no3.notna().sum())
+#print("Finite nitrate with finite SA and CT:",
+#      (no3.notna() & obs["SA"].notna() & obs["CT"].notna()).sum())
 
 # SKIPPING internal consistency of carbonate chemistry for ORCA, which lacks 
 # those measurements
@@ -679,12 +683,11 @@ EstDates_for_predictions = prediction_grid["year"].astype(int).tolist()
 
 
 esper_data_path = Path(
-    "/Users/lara/Documents/Python/FinalPackage_0708/PyESPER/PyESPER/data"
+    "/Users/lara/Documents/Python/FinalPackage_0708/PyESPER/PyESPER"
 )
 
 Estimates, Uncertainties = mixed(
     ["oxygen"],
-    str(esper_data_path),
     OutputCoordinates,
     PredictorMeasurements,
     EstDates=EstDates_for_predictions,
@@ -760,20 +763,28 @@ samples_with_estimates["uncertainties_away"] = (
     / samples_with_estimates["uncertainty"]
 )
 
-# %% Inspect erroneous profiles and casts, as needed
+# %% Inspect mean profile and an individual cast, as needed
 
-year_check = 2025
+year_check = 2026
 
+# This file covers Dec 1–10, 2026, so this is a sample-period mean,
+# not a full annual mean.
 profile = (
-    comparison.loc[comparison["year"].eq(year_check)]
-    .sort_values("z_key")
+    mean_comparison.loc[
+        mean_comparison["year"].eq(year_check)
+        & np.isfinite(mean_comparison["mean_observed"])
+        & np.isfinite(mean_comparison["estimate"])
+    ]
+    .sort_values("depth_bin")
 )
 
 fig, ax = plt.subplots(figsize=(6, 9))
-ax.plot(profile["mean_observed"], profile["z_key"], label="ORCA annual mean")
-ax.plot(profile["estimate"], profile["z_key"], label="ESPER estimate")
+ax.plot(profile["mean_observed"], profile["depth_bin"],
+        label="ORCA mean across casts")
+ax.plot(profile["estimate"], profile["depth_bin"],
+        label="ESPER estimate")
 ax.fill_betweenx(
-    profile["z_key"],
+    profile["depth_bin"],
     profile["estimate"] - profile["uncertainty"],
     profile["estimate"] + profile["uncertainty"],
     alpha=0.2,
@@ -782,79 +793,94 @@ ax.fill_betweenx(
 ax.invert_yaxis()
 ax.set_xlabel("Dissolved oxygen (µmol/kg)")
 ax.set_ylabel("Depth (m)")
-ax.set_title(f"{StationName} {year_check}: annual oxygen profile")
+ax.set_title(f"{StationName} {year_check}: sample-period oxygen profile")
 ax.grid(alpha=0.3)
 ax.legend()
 plt.tight_layout()
 plt.show()
 
-target_index = 5224930
 
-target = obs.loc[obs["index"].eq(target_index)].iloc[0]
-print(target[["index", "time", "z", "DO (umol kg-1)"]])
+# Choose a cast from the current CI dataset.
+target_cast_number = (
+    obs.loc[obs["year"].eq(year_check), "cast_number"]
+    .dropna()
+    .iloc[0]
+)
+print("Inspecting cast:", target_cast_number)
 
-if "cast_start_time" not in obs.columns:
-    raise KeyError("obs has no cast_start_time column to group profile samples.")
-
-cast = (
-    obs.loc[obs["cast_start_time"].eq(target["cast_start_time"])]
-    .dropna(subset=["z", "DO (umol kg-1)"])
-    .sort_values("z")
+cast_profile = (
+    cast_bin.loc[
+        cast_bin["year"].eq(year_check)
+        & cast_bin["cast_number"].eq(target_cast_number)
+        & np.isfinite(cast_bin["observed_oxygen"])
+    ]
+    .sort_values("depth_bin")
     .copy()
 )
 
-pred = prediction_grid.loc[
-    prediction_grid["year"].astype(int).eq(int(target["year"]))
-].copy()
+cast_predictions = prediction_grid.loc[
+    prediction_grid["year"].eq(year_check),
+    ["depth_bin", "estimate", "uncertainty"],
+]
 
-cast["z_key"] = cast["z"].round(3)
-pred["z_key"] = pred["z"].round(3)
-
-cast = cast.merge(
-    pred[["z_key", "estimate", "uncertainty"]],
-    on="z_key",
+cast_profile = cast_profile.merge(
+    cast_predictions,
+    on="depth_bin",
     how="left",
-    validate="many_to_one",
+    validate="one_to_one",
 )
 
 fig, ax = plt.subplots(figsize=(6, 9))
-ax.plot(cast["DO (umol kg-1)"], cast["z"], "o-", label="ORCA cast")
-ax.plot(cast["estimate"], cast["z"], "-", label="ESPER annual estimate")
+ax.plot(cast_profile["observed_oxygen"], cast_profile["depth_bin"],
+        "o-", label="ORCA cast, depth-bin means")
+ax.plot(cast_profile["estimate"], cast_profile["depth_bin"],
+        "-", label="ESPER sample-period estimate")
 ax.invert_yaxis()
 ax.set_xlabel("Dissolved oxygen (µmol/kg)")
 ax.set_ylabel("Depth (m)")
-ax.set_title(f"Cast starting {target['cast_start_time']}")
+ax.set_title(f"{StationName} cast {target_cast_number}")
 ax.grid(alpha=0.3)
 ax.legend()
 plt.tight_layout()
 plt.show()
 
-year_check = 2025
-z_min, z_max = 2, 90
-min_n = 20
 
-p = comparison.loc[
-    comparison["year"].eq(year_check)
-    & comparison["z_key"].between(z_min, z_max)
-    & (comparison["n_observations"] >= min_n)
-    & np.isfinite(comparison["mean_observed"])
-    & np.isfinite(comparison["estimate"])
-].sort_values("z_key").drop_duplicates("z_key")
+# Depth-weighted comparison over a shared depth range.
+z_min, z_max = 2, 40
+min_casts = 3
+
+p = (
+    mean_comparison.loc[
+        mean_comparison["year"].eq(year_check)
+        & mean_comparison["depth_bin"].between(z_min, z_max)
+        & (mean_comparison["n_casts_with_oxygen"] >= min_casts)
+        & np.isfinite(mean_comparison["mean_observed"])
+        & np.isfinite(mean_comparison["estimate"])
+    ]
+    .sort_values("depth_bin")
+    .drop_duplicates("depth_bin")
+)
 
 if len(p) < 2:
-    raise ValueError("Not enough shared depth levels to calculate depth averages.")
+    raise ValueError("Not enough shared depth bins to calculate depth averages.")
 
-depth = p["z_key"].to_numpy()
+depth = p["depth_bin"].to_numpy(dtype=float)
 depth_span = depth[-1] - depth[0]
 
-# Depth-weighted averages of the annual mean profiles
-orca_depth_average = np.trapezoid(p["mean_observed"], depth) / depth_span
-esper_depth_average = np.trapezoid(p["estimate"], depth) / depth_span
+orca_depth_average = (
+    np.trapezoid(p["mean_observed"].to_numpy(dtype=float), x=depth)
+    / depth_span
+)
+esper_depth_average = (
+    np.trapezoid(p["estimate"].to_numpy(dtype=float), x=depth)
+    / depth_span
+)
 
 print(f"Depth range used: {depth[0]:.2f}–{depth[-1]:.2f} m")
 print(f"ORCA depth-averaged oxygen:  {orca_depth_average:.2f} µmol/kg")
 print(f"ESPER depth-averaged oxygen: {esper_depth_average:.2f} µmol/kg")
-print(f"ORCA − ESPER:                {orca_depth_average - esper_depth_average:.2f} µmol/kg")
+print(f"ORCA − ESPER:                "
+      f"{orca_depth_average - esper_depth_average:.2f} µmol/kg")
 # %% Save the file for future binning and compilation, but first inspect obs
 
 # Inspect obs before saving it to Parquet
@@ -913,9 +939,8 @@ out_file = Path(f"ORCA_{StationName}_qc.parquet")
 # "index" is your observation ID column; index=False refers to the pandas index.
 obs_to_save.to_parquet(
     out_file,
-    engine="pyarrow",
+    engine="fastparquet",
     compression="zstd",
-    compression_level=6,
     index=False,
 )
 
