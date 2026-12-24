@@ -465,21 +465,46 @@ flags |robust z-score| > threshold within each depth's local time series.
 Flags are review candidates, not automatic exclusions.
 """
 
-def screen_spikes_by_depth(
+def screen_spikes_by_depth_bin(
     obs,
     variables,
     year,
-    threshold=15.0, # of MAD beyond rolling median
-    window=30, # number of adjacent points, same depth level and year
-    min_periods=7, # must have at least this # observations to calculate MAD and median
+    bin_width=0.5,
+    threshold=15.0,
+    window=11,
+    min_periods=5,
 ):
-    """Return long-form candidate rows using rolling median/MAD by depth."""
-    data = obs.loc[obs["time"].notna() & obs["z"].notna()].copy()
-    data["time"] = pd.to_datetime(data["time"], utc=True)
-    data = data.loc[data["time"].dt.year.eq(year)]
+    """Flag unusual cast-by-depth-bin medians within one calendar year.
+
+    Each cast contributes at most one median per variable and depth bin.
+    The rolling median/MAD comparison is then performed across casts within
+    each depth bin. Flags are review candidates, not automatic removals.
+    """
+    required = {"time", "year", "cast_number", "z"}
+    missing = required.difference(obs.columns)
+    if missing:
+        raise KeyError(f"obs is missing required columns: {sorted(missing)}")
+    if bin_width <= 0:
+        raise ValueError("bin_width must be positive")
+
+    data = obs.loc[
+        obs["time"].notna()
+        & obs["year"].notna()
+        & obs["cast_number"].notna()
+        & obs["z"].notna()
+        & pd.to_numeric(obs["z"], errors="coerce").ge(0)
+    ].copy()
+    data["time"] = pd.to_datetime(data["time"], utc=True, errors="coerce")
+    data["year"] = pd.to_numeric(data["year"], errors="coerce")
+    data["z"] = pd.to_numeric(data["z"], errors="coerce")
+    data = data.loc[data["year"].eq(year)].copy()
+    data["depth_bin"] = (
+        np.floor(data["z"] / bin_width) * bin_width + bin_width / 2
+    ).round(3)
+
     results = []
 
-    def rolling_mad(values): # median absolute deviation, less influenced by extremes than SD
+    def rolling_mad(values):
         median = np.median(values)
         return np.median(np.abs(values - median))
 
@@ -488,106 +513,157 @@ def screen_spikes_by_depth(
             print(f"Skipping missing column: {variable}")
             continue
 
-        work = data.loc[:, [c for c in ["index", "time", "z", variable]
-                           if c in data.columns]].copy()
+        work = data[
+            [c for c in ["index", "cast_number", "time", "year", "z", "depth_bin", variable]
+             if c in data.columns]
+        ].copy()
         work[variable] = pd.to_numeric(work[variable], errors="coerce")
-        work = work.loc[np.isfinite(work[variable])].sort_values(["z", "time"])
+        work = work.loc[np.isfinite(work[variable])].copy()
         if work.empty:
             print(f"{variable}: no finite values in {year}")
             continue
 
-        grouped = work.groupby("z", sort=False)[variable]
+        # Collapse high-frequency samples to one robust value per cast/bin.
+        keys = ["year", "cast_number", "depth_bin"]
+        cast_bins = (
+            work.groupby(keys, as_index=False, sort=False)
+            .agg(
+                time=("time", "median"),
+                z_median=("z", "median"),
+                value=(variable, "median"),
+                n_samples=(variable, "size"),
+                **({"index_first": ("index", "min")} if "index" in work else {}),
+            )
+            .sort_values(["depth_bin", "time", "cast_number"])
+            .reset_index(drop=True)
+        )
+
+        grouped = cast_bins.groupby("depth_bin", sort=False)["value"]
         local_median = grouped.transform(
             lambda s: s.rolling(window, center=True, min_periods=min_periods).median()
         )
         local_mad = grouped.transform(
             lambda s: s.rolling(window, center=True, min_periods=min_periods)
-                      .apply(rolling_mad, raw=True)
+            .apply(rolling_mad, raw=True)
         )
         denominator = 1.4826 * local_mad
-        robust_z = (work[variable] - local_median).abs() / denominator.where(
+        robust_z = (cast_bins["value"] - local_median).abs() / denominator.where(
             denominator > 0
         )
-
         candidate = robust_z.gt(threshold) & np.isfinite(robust_z)
 
-        flagged = work.loc[candidate].copy()
+        flagged = cast_bins.loc[candidate].copy()
         if not flagged.empty:
             flagged["variable"] = variable
-            flagged["value"] = flagged[variable]
             flagged["local_median"] = local_median.loc[flagged.index]
             flagged["local_MAD"] = local_mad.loc[flagged.index]
             flagged["robust_z"] = robust_z.loc[flagged.index]
-            results.append(flagged.drop(columns=[variable]))
+            results.append(flagged)
 
+        n_cast_bins = len(cast_bins)
         zero_mad = int((local_mad.eq(0) & local_median.notna()).sum())
         print(
-            f"{variable}: checked {len(work):,} finite values; "
+            f"{variable}: checked {n_cast_bins:,} cast-bin values; "
             f"{int(candidate.sum()):,} candidate(s); "
             f"{zero_mad:,} rows have zero local MAD (score undefined)"
         )
 
     if results:
         return pd.concat(results, ignore_index=True).sort_values(
-            ["variable", "time", "z"]
+            ["variable", "time", "depth_bin", "cast_number"]
         )
-    return pd.DataFrame(
-        columns=["index", "time", "z", "variable", "value",
-                 "local_median", "local_MAD", "robust_z"]
-    )
+
+    return pd.DataFrame(columns=[
+        "index_first", "cast_number", "time", "year", "z_median",
+        "depth_bin", "value", "n_samples", "variable", "local_median",
+        "local_MAD", "robust_z",
+    ])
 
 
-# Include whichever of these columns exist in `obs`.
+# Select all available screening variables and calendar years.
 variables_to_screen = [
-    "Chl (mg m-3)",
-    "SA",
-    "CT",
-    "NO3 (uM)",
-    "DO (uM)",
+    col for col in ["Chl (mg m-3)", "SA", "CT", "NO3 (uM)", "DO (uM)"]
+    if col in obs.columns
 ]
-variables_to_screen = [v for v in variables_to_screen if v in obs.columns]
+obs["time"] = pd.to_datetime(obs["time"], utc=True, errors="coerce")
+obs["year"] = obs["time"].dt.year  # keep the year filter synchronized with time
 
-obs["time"] = pd.to_datetime(obs["time"], utc=True)
-years = sorted(obs["time"].dropna().dt.year.unique())
-
-candidate_frames = []
-
-year_to_check = 2010  # change to the year you want to inspect
-
-candidates_year = screen_spikes_by_depth(
-    obs,
-    variables=variables_to_screen,
-    year=year_to_check,
-    threshold=15.0,
-    window=30,
-    min_periods=7,
+# Exclude the known timestamp-corrupt year if those casts have not already
+# been removed from obs. Remove 1970 from this set if its timestamps are fixed.
+exclude_years = {1970}
+years_to_check = sorted(
+    int(y) for y in obs["time"].dropna().dt.year.unique()
+    if int(y) not in exclude_years
 )
 
-print(candidates_year.head(30).to_string(index=False))
+BIN_WIDTH = 0.5
+candidate_frames = []
+for year_to_check in years_to_check:
+    print(f"\nScreening {year_to_check}...")
+    candidates_year = screen_spikes_by_depth_bin(
+        obs,
+        variables=variables_to_screen,
+        year=year_to_check,
+        bin_width=BIN_WIDTH,  # try 1.0 m if cast coverage per bin is sparse
+        threshold=15.0,
+        window=11,            # neighboring cast-bin values within a depth bin
+        min_periods=5,
+    )
+    if not candidates_year.empty:
+        candidate_frames.append(candidates_year)
+
+candidates_all = (
+    pd.concat(candidate_frames, ignore_index=True)
+    if candidate_frames
+    else pd.DataFrame(columns=[
+        "index_first", "cast_number", "time", "year", "z_median",
+        "depth_bin", "value", "n_samples", "variable", "local_median",
+        "local_MAD", "robust_z",
+    ])
+)
+print(f"\\nTotal flagged cast-bin candidates: {len(candidates_all):,}")
+print(candidates_all.head(30).to_string(index=False))
+
+# Candidate counts are cast-bin values, not raw high-frequency samples.
+if not candidates_all.empty:
+    print("\\nCandidates by year and variable:")
+    print(candidates_all.groupby(["year", "variable"]).size().to_string())
+
+# Retrieve the raw samples that contributed to flagged cast/bin candidates.
+raw_review_frames = []
+for variable in variables_to_screen:
+    flagged_bins = candidates_all.loc[
+        candidates_all["variable"].eq(variable),
+        ["year", "cast_number", "depth_bin", "value", "robust_z"],
+    ]
+    if flagged_bins.empty:
+        continue
+
+    raw = obs[["index", "cast_number", "time", "year", "z", variable]].copy()
+    raw["year"] = pd.to_numeric(raw["year"], errors="coerce")
+    raw["depth_bin"] = (
+        np.floor(pd.to_numeric(raw["z"], errors="coerce") / BIN_WIDTH)
+        * BIN_WIDTH + BIN_WIDTH / 2
+    ).round(3)
+    raw = raw.merge(
+        flagged_bins,
+        on=["year", "cast_number", "depth_bin"],
+        how="inner",
+        suffixes=("_sample", "_castbin"),
+        validate="many_to_one",
+    )
+    raw["variable"] = variable
+    raw["sample_value"] = pd.to_numeric(raw[variable], errors="coerce")
+    raw_review_frames.append(raw)
+
+raw_review = (
+    pd.concat(raw_review_frames, ignore_index=True)
+    if raw_review_frames
+    else pd.DataFrame()
+)
+print("Raw samples in flagged cast/depth bins:", len(raw_review))
 
 
-#for year in years: UNHASH TO DO ALL YEARS
-#    candidates_year = screen_spikes_by_depth(
-#        obs,
-#        variables=variables_to_screen,
-#        year=year,
-#        threshold=15.0,
-#        window=30, # number adjacent points on the same depth level and year
-#        min_periods=7,
-#    )
-#    if not candidates_year.empty:
-#        candidate_frames.append(candidates_year)
-
-#candidates = (
-#    pd.concat(candidate_frames, ignore_index=True)
-#    if candidate_frames
-#    else pd.DataFrame()
-#)
-
-#print(candidates.head(30).to_string(index=False))
-
-# Optional: save flagged rows for manual review, change name below accordingly.
-# candidates.to_csv("ORCA_2024_spike_candidates.csv", index=False)
 # %% Figures
 
 # One figure per variable; gray points are all screened observations and
@@ -596,100 +672,110 @@ print(candidates_year.head(30).to_string(index=False))
 # re-run %matplotlib qt in the console for interactive plots on variable 
 # (variables_plot), year of interest only (years_plot)!
 
-years_plot =  [2010] #years
-variables_plot =  variables_to_screen #["DO (uM)"]
+# Plot raw L1 observations and depth-bin spike candidates for one year.
+# Requires: obs, candidates_year, variables_to_screen, StationName,
+# numpy, pandas, and matplotlib already defined/imported.
+
+# Plot raw L1 samples and depth-bin spike candidates for multiple years.
+# Requires: obs, candidates_all, variables_to_screen, years_to_check,
+# StationName, numpy, pandas, and matplotlib already defined/imported.
+
+# Use the same bin width as screen_spikes_by_depth_bin.
+BIN_WIDTH = 0.5
+years_plot = years_to_check  # or [2010, 2011] for selected years
+variables_plot = variables_to_screen  # or ["DO (uM)"]
+
+obs = obs.copy()
+obs["time"] = pd.to_datetime(obs["time"], utc=True, errors="coerce")
+obs["year"] = pd.to_numeric(obs["year"], errors="coerce")
+
+# Ensure the combined candidate table has numeric year values.
+candidates_all = candidates_all.copy()
+if not candidates_all.empty:
+    candidates_all["year"] = pd.to_numeric(candidates_all["year"], errors="coerce")
 
 for plot_year in years_plot:
     plot_data = obs.loc[
         obs["time"].notna()
         & obs["z"].notna()
-        & obs["time"].dt.year.eq(plot_year)
+        & obs["year"].eq(plot_year)
     ].copy()
 
-    year_candidates = candidates.loc[
-        pd.to_datetime(candidates["time"], utc=True).dt.year.eq(plot_year)
-    ]
+    if plot_data.empty:
+        print(f"No observations for {plot_year}; skipping.")
+        continue
+
+    # candidates_all contains screening results from all years.
+    if candidates_all.empty:
+        year_candidates = candidates_all.copy()
+    else:
+        year_candidates = candidates_all.loc[
+            candidates_all["year"].eq(plot_year)
+        ].copy()
 
     for variable in variables_plot:
+        if variable not in plot_data.columns:
+            print(f"Skipping missing observation column: {variable}")
+            continue
+
         values = pd.to_numeric(plot_data[variable], errors="coerce")
         plot_data_var = plot_data.loc[np.isfinite(values)].copy()
         if plot_data_var.empty:
+            print(f"No finite {variable} observations for {plot_year}")
             continue
-
-        fig, ax = plt.subplots(figsize=(13, 5))
-
-        # Draw a subset of background observations to reduce rendering load.
-        background = plot_data_var.iloc[::5]
-        ax.scatter(
-            background["time"], background[variable],
-            c=background["z"], cmap="viridis", s=5, alpha=0.4,
-            linewidths=0, rasterized=True,
-        )
 
         flagged = year_candidates.loc[
             year_candidates["variable"].eq(variable)
-        ].reset_index(drop=True)
+        ].copy().reset_index(drop=True)
+
+        fig, ax = plt.subplots(figsize=(13, 5))
+
+        # Downsample background raw observations to reduce rendering load.
+        background = plot_data_var.iloc[::10]
+        points = ax.scatter(
+            background["time"], background[variable],
+            c=background["z"], cmap="viridis", s=5, alpha=0.35,
+            linewidths=0, rasterized=True,
+        )
+        fig.colorbar(points, ax=ax, label="Depth (m; positive down)")
 
         if not flagged.empty:
             candidate_points = ax.scatter(
-                flagged["time"], flagged["value"],
-                s=65, marker="x", color="darkorange", linewidths=1.8,
+                pd.to_datetime(flagged["time"], utc=True), flagged["value"],
+                s=75, marker="x", color="darkorange", linewidths=1.8,
                 picker=8, zorder=3,
+                label=f"Cast-bin candidates (n={len(flagged)})",
             )
+            ax.legend(frameon=False)
 
-            def report_candidate(event, points=candidate_points, data=flagged):
-                if event.artist is points and len(event.ind):
-                    row = data.iloc[event.ind[0]]
+            def report_candidate(
+                event,
+                points=candidate_points,
+                rows=flagged.copy(),
+                variable=variable,
+            ):
+                if event.artist is not points or len(event.ind) == 0:
+                    return
+                for point_index in event.ind:
+                    row = rows.iloc[point_index]
                     print(
-                        f"index={row.get('index')}, time={row['time']}, "
-                        f"depth={row['z']} m, {row['variable']}={row['value']}"
+                        f"variable={variable}, year={row['year']}, "
+                        f"cast={row['cast_number']}, time={row['time']}, "
+                        f"depth_bin={row['depth_bin']} m, "
+                        f"median_depth={row['z_median']:.3f} m, "
+                        f"cast_bin_median={row['value']:.6g}, "
+                        f"robust_z={row['robust_z']:.2f}, "
+                        f"n_samples={row['n_samples']}"
                     )
 
             fig.canvas.mpl_connect("pick_event", report_candidate)
 
-        def report_picked_point(
-            event,
-            points=candidate_points,
-            data=plot_data_var.copy(),
-            variable=variable,
-            ax=ax,
-        ):
-            if event.artist is not points or len(event.ind) == 0:
-                return
-
-            offsets = points.get_offsets()[event.ind]
-            pixel_xy = ax.transData.transform(offsets)
-            mouse_xy = [event.mouseevent.x, event.mouseevent.y]
-            nearest = event.ind[
-                np.argmin(np.linalg.norm(pixel_xy - mouse_xy, axis=1))
-            ]
-
-            row = data.iloc[nearest]
-            print(
-                f"index={row.get('index')}, time={row['time']}, "
-                f"depth={row['z']} m, {variable}={row[variable]}"
-            )
-
-        fig.canvas.mpl_connect("pick_event", report_picked_point)
-
-        ax.set_title(f"{StationName} {plot_year}: {variable}")
+        ax.set_title(f"{StationName} {plot_year}: {variable} (L1 samples + cast-bin flags)")
         ax.set_xlabel("Time (UTC)")
         ax.set_ylabel(variable)
         ax.grid(True, alpha=0.25)
         fig.tight_layout()
         plt.show()
-        
-# If identified, set points that were erroneous to NaN; modify as needed
-
-#chl_col = "Chl (mg m-3)"
-
-#mask = pd.to_numeric(obs["index"], errors="coerce").eq(3536252)
-#print(obs.loc[mask, ["index", "time", "z", chl_col]])
-
-#if mask.sum() != 1:
-#    raise ValueError(f"Expected one matching row; found {mask.sum()}")
-
-#obs.loc[mask, chl_col] = np.nan
 
 # %% Compare to PyESPER estimates
 

@@ -239,3 +239,6 @@ results/
 
 # macOS
 .DS_Store
+
+# Large generated QC datasets
+Observations/ORCA/QCd_ORCA_data/*.parquet
